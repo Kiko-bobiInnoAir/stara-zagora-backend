@@ -520,11 +520,15 @@ if (tripData?.trip && lineNumber) {
         }
     })
 
-    if (
-    !routes[directionKey] ||
-    !routes[directionKey].stops ||
-    newStops.length > routes[directionKey].stops.length
-) {
+    const existingStops = routes[directionKey]?.stops || []
+    const routeChanged =
+        newStops.length !== existingStops.length ||
+        newStops.some((stop, index) => {
+            const oldStop = existingStops[index]
+            return !oldStop || String(oldStop.id) !== String(stop.id)
+        })
+
+    if (!routes[directionKey] || !routes[directionKey].stops || routeChanged) {
 
       
 
@@ -559,7 +563,9 @@ console.log("route last =", route?.stops?.at(-1)?.name)
         // Progress belongs to the selected trip, not only to the vehicle.
         // This prevents an old route from being reused when the same bus
         // starts another trip/line.
-        const progressKey = `${vehicleId}:${tripId}`
+        // Include route/direction in the key: a vehicle can start another
+        // direction/trip without reusing the previous route's stop index.
+        const progressKey = `${vehicleId}:${directionKey}:${tripId || "active"}`
         let progress = vehicleProgress.get(progressKey)
 
         // First start: choose the stop nearest to the vehicle.
@@ -610,8 +616,7 @@ console.log("route last =", route?.stops?.at(-1)?.name)
                     progress.reachedCurrentStop = true
                 }
 
-                // Only after the bus has actually reached the stop and
-                // then moved more than 20 m away do we advance.
+                // Normal progression: it reached the stop, then left it.
                 if (
                     progress.reachedCurrentStop &&
                     currentDistance > 20 &&
@@ -619,6 +624,29 @@ console.log("route last =", route?.stops?.at(-1)?.name)
                 ) {
                     progress.currentIndex++
                     progress.reachedCurrentStop = false
+                }
+
+                // Recovery if GPS skipped the 20 m arrival window between
+                // polls: advance only forward, and only when the vehicle is
+                // close to a later stop. Never move the route index backward.
+                let nearestForwardIndex = -1
+                let nearestForwardDistance = Infinity
+                for (let i = progress.currentIndex + 1; i < route.stops.length; i++) {
+                    const candidate = route.stops[i]
+                    if (!candidate?.geo?.coords) continue
+                    const d = distance(
+                        lat, lon,
+                        candidate.geo.coords[0],
+                        candidate.geo.coords[1]
+                    )
+                    if (d < nearestForwardDistance) {
+                        nearestForwardDistance = d
+                        nearestForwardIndex = i
+                    }
+                }
+                if (nearestForwardIndex > progress.currentIndex && nearestForwardDistance <= 60) {
+                    progress.currentIndex = nearestForwardIndex
+                    progress.reachedCurrentStop = nearestForwardDistance <= 20
                 }
             }
         }
