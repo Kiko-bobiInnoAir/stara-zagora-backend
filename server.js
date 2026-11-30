@@ -95,34 +95,63 @@ return null
 // LOAD STOPS + LINES
 // =======================
 function normalizeStop(raw) {
-    // Livetransport /data returns stops as positional arrays, not {id, name}.
+    // /data returns route-specific stop rows as positional arrays:
+    // [id, city, groups, localizedName, routeKey, [lat, lon], boardId, lineKeys]
     if (Array.isArray(raw)) {
-        const id = String(raw[0] ?? "")
-        const name = raw[3] ?? {}
-        const coords = Array.isArray(raw[5]) ? raw[5] : null
-        const boardId = raw[6] != null ? String(raw[6]) : id
-
-        return {
-            id,
-            name,
-            geo: coords ? { coords } : null,
-            boardId,
-            raw
-        }
+        const id = String(raw[0] ?? "");
+        const name = raw[3] ?? {};
+        const coords = Array.isArray(raw[5]) ? raw[5] : null;
+        const boardId = raw[6] != null ? String(raw[6]) : id;
+        return { id, name, geo: coords ? { coords } : null, boardId, routeKey: String(raw[4] ?? ""), raw };
     }
-
-    // Keep compatibility if the upstream API later returns objects.
     if (raw && typeof raw === "object") {
-        const id = String(raw.id ?? "")
-        const name = raw.name ?? {}
-        const coords = raw.geo?.coords ??
-            (Array.isArray(raw.coords) ? raw.coords : null)
-        const boardId = String(raw.boardId ?? raw.virtualBoardId ?? raw.id ?? "")
-
-        return { ...raw, id, name, geo: raw.geo ?? (coords ? { coords } : null), boardId }
+        const id = String(raw.id ?? "");
+        const name = raw.name ?? {};
+        const coords = raw.geo?.coords ?? (Array.isArray(raw.coords) ? raw.coords : null);
+        const boardId = String(raw.boardId ?? raw.virtualBoardId ?? raw.id ?? "");
+        return { ...raw, id, name, geo: raw.geo ?? (coords ? { coords } : null), boardId };
     }
+    return null;
+}
 
-    return null
+function localizedStopName(name) {
+    if (typeof name === "string") return name;
+    return name?.bg || name?.en || "";
+}
+
+// Each upstream row can represent the same physical stop on a different
+// line. Use boardId as the physical stop identity for polling, while keeping
+// the untouched upstream payload available at /stops for older app builds.
+function uniquePhysicalStops(rows) {
+    const byBoard = new Map();
+    for (const stop of rows) {
+        if (!stop?.id || !stop?.boardId) continue;
+        const key = String(stop.boardId);
+        const old = byBoard.get(key);
+        // Prefer a record with a usable localized name and coordinates.
+        const score = (localizedStopName(stop.name) ? 1 : 0) + (stop.geo?.coords?.length === 2 ? 2 : 0);
+        const oldScore = old ? (localizedStopName(old.name) ? 1 : 0) + (old.geo?.coords?.length === 2 ? 2 : 0) : -1;
+        if (!old || score > oldScore) byBoard.set(key, stop);
+    }
+    return [...byBoard.values()];
+}
+
+// The live API currently returns arrivals as positional tuples, not objects.
+// Convert only for backend logic; /arrivals continues returning raw upstream data.
+function normalizeArrival(raw) {
+    if (!Array.isArray(raw)) return raw && typeof raw === "object" ? raw : null;
+    const trip = Array.isArray(raw[0]) ? raw[0] : [];
+    const timing = Array.isArray(raw[1]) ? raw[1] : [];
+    const destination = trip[7] && typeof trip[7] === "object" ? trip[7] : {};
+    return {
+        raw,
+        tripId: trip[0] != null ? String(trip[0]) : "",
+        lineId: trip[6] != null ? String(trip[6]) : (Array.isArray(trip[2]) ? String(trip[2][0] || "") : ""),
+        destination,
+        vehicleId: raw[2] != null ? String(raw[2]) : "",
+        scheduled: Number(timing[0] || 0),
+        delay: Number(timing[1] || 0)
+    };
 }
 
 async function loadStops() {
@@ -135,22 +164,34 @@ async function loadStops() {
             throw new Error("Unexpected /data format: stops array missing")
         }
 
-        // Keep the upstream payload unchanged for the legacy Android client.
-        stopsCache = data.stops
-
-        normalizedStops = stopsCache
-            .map(normalizeStop)
-            .filter(s => s && s.id)
+        // Deduplicate route-specific rows into one physical stop per boardId.
+        // Keep the original positional-array shape expected by Android clients.
+        const allRawStops = data.stops;
+        const allNormalizedStops = allRawStops.map(normalizeStop).filter(s => s && s.id);
+        normalizedStops = uniquePhysicalStops(allNormalizedStops);
+        const rawByBoard = new Map();
+        for (const stop of normalizedStops) {
+            const raw = Array.isArray(stop.raw) ? stop.raw.slice() : stop.raw;
+            if (Array.isArray(raw)) {
+                const lineKeys = new Set();
+                for (const candidate of allNormalizedStops) {
+                    if (candidate.boardId === stop.boardId && Array.isArray(candidate.raw?.[7])) {
+                        candidate.raw[7].forEach(k => lineKeys.add(String(k)));
+                    }
+                }
+                if (lineKeys.size) raw[7] = [...lineKeys];
+            }
+            rawByBoard.set(stop.boardId, raw);
+        }
+        stopsCache = [...rawByBoard.values()];
 
         stopsById = {}
         stopIdByBoardId = {}
-
         for (const stop of normalizedStops) {
-            stopsById[stop.id] = stop
-            if (stop.boardId) {
-                stopIdByBoardId[stop.boardId] = stop.id
-            }
+            stopsById[stop.id] = stop;
+            if (stop.boardId) stopIdByBoardId[stop.boardId] = stop.id;
         }
+        console.log(`🚌 Upstream rows: ${stopsCache.length}; unique physical stops by boardId: ${normalizedStops.length}`);
 
         // Current API uses "routes", not "lines".
         linesById = {}
@@ -206,7 +247,10 @@ try {
 const res = await fetch(`${API}/virtual-board/${stopId}?limit=20`)
 if (res.ok) {
 const data = await res.json()
-arrivalsCache[stopId] = data.departures || []
+const departures = Array.isArray(data)
+    ? data
+    : (Array.isArray(data?.departures) ? data.departures : (Array.isArray(data?.data) ? data.data : []));
+arrivalsCache[stopId] = departures
 }
 } catch {}
 
@@ -227,11 +271,9 @@ if (!stopsCache.length) return
 
 
 const batch = normalizedStops.slice(currentIndex, currentIndex + BATCH_SIZE)
-
 for (const stop of batch) enqueue(stop.boardId || stop.id)
-
 currentIndex += BATCH_SIZE
-if (currentIndex >= stopsCache.length) currentIndex = 0
+if (currentIndex >= normalizedStops.length) currentIndex = 0
 
 
 }
@@ -422,17 +464,13 @@ let arrivalData = null
         // директно го намираме по vehicle ID
         // ==========================================
 
-        if (!vehicleId) {
-
+        if (requestedVehicleId) {
             for (const stopId in arrivalsCache) {
 
-                for (const a of arrivalsCache[stopId]) {
-
-                    if (
-                        a.vehicleId &&
-                        a.vehicleId.split("/").pop() ===
-                        requestedVehicleId
-                    ) {
+                for (const rawArrival of arrivalsCache[stopId]) {
+                    const a = normalizeArrival(rawArrival);
+                    if (!a) continue;
+                    if (a.vehicleId && a.vehicleId.split("/").pop() === requestedVehicleId) {
 
                         arrivalData = a
 
@@ -454,8 +492,9 @@ let arrivalData = null
 
             for (const stopId in arrivalsCache) {
 
-                for (const a of arrivalsCache[stopId]) {
-
+                for (const rawArrival of arrivalsCache[stopId]) {
+                    const a = normalizeArrival(rawArrival);
+                    if (!a) continue;
                     if (a.tripId === tripId) {
 
                         arrivalData = a
@@ -484,7 +523,9 @@ let arrivalData = null
         }
 
 for (const stopId in arrivalsCache) {
-for (const a of arrivalsCache[stopId]) {
+for (const rawArrival of arrivalsCache[stopId]) {
+const a = normalizeArrival(rawArrival);
+if (!a) continue;
 if (a.tripId === tripId) {
 arrivalData = a
 
@@ -550,7 +591,7 @@ let eta = 0
 let etaTime = now
 
 const tripData = await getTripSafe(vehicleId)
-console.log(JSON.stringify(tripData, null, 2))
+if (!tripData) console.log("Trip details not available for", vehicleId)
 
 // =======================
 // ✅ FIX ЛИНИЯ (94 вместо 22)
@@ -817,10 +858,6 @@ console.log("Server running on port " + PORT)
 async function startServer() {
 await loadStops()
 
-
-for (let i = 0; i < Math.min(normalizedStops.length, 50); i++) {
-enqueue(normalizedStops[i].boardId || normalizedStops[i].id)
-}
 
 processQueue()
 connectWS()
