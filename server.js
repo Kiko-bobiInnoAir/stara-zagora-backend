@@ -33,6 +33,9 @@ let stopsById = {}
 let stopIdByBoardId = {}
 let linesById = {}
 let arrivalsCache = {}
+const arrivalsFetchedAt = {}
+const arrivalsPending = new Map()
+const ARRIVALS_CACHE_TTL = 20000
 let vehiclesCache = []
 
 let ws = null
@@ -218,46 +221,61 @@ async function loadStops() {
 }
 
 // =======================
-// QUEUE
+// QUEUE — serialized upstream requests, with shared promises per boardId
 // =======================
 const requestQueue = []
 let isProcessing = false
 
-function enqueue(stopId) {
-if (!requestQueue.includes(stopId)) {
-requestQueue.push(stopId)
-}
+function enqueue(stopId, force = false) {
+    const key = String(stopId)
+    const cached = arrivalsCache[key]
+    const fresh = cached && Date.now() - (arrivalsFetchedAt[key] || 0) < ARRIVALS_CACHE_TTL
+
+    if (!force && fresh) return Promise.resolve(cached)
+    if (arrivalsPending.has(key)) return arrivalsPending.get(key)
+
+    const promise = new Promise((resolve, reject) => {
+        requestQueue.push({ stopId: key, resolve, reject })
+    })
+    arrivalsPending.set(key, promise)
+    return promise
 }
 
 async function processQueue() {
-if (isProcessing) return
-isProcessing = true
+    if (isProcessing) return
+    isProcessing = true
 
+    while (true) {
+        if (!requestQueue.length) {
+            await delay(200)
+            continue
+        }
 
-while (true) {
+        const job = requestQueue.shift()
+        const { stopId } = job
+        try {
+            const res = await fetch(`${API}/virtual-board/${encodeURIComponent(stopId)}?limit=20`)
+            if (!res.ok) throw new Error(`LiveTransport virtual-board ${stopId}: HTTP ${res.status}`)
 
-if (!requestQueue.length) {
-await delay(200)
-continue
-}
+            const data = await res.json()
+            const departures = Array.isArray(data)
+                ? data
+                : (Array.isArray(data?.departures) ? data.departures
+                    : (Array.isArray(data?.data) ? data.data : []))
 
-const stopId = requestQueue.shift()
+            arrivalsCache[stopId] = departures
+            arrivalsFetchedAt[stopId] = Date.now()
+            job.resolve(departures)
+        } catch (e) {
+            console.log(`Arrivals error for boardId ${stopId}:`, e.message)
+            job.reject(e)
+        } finally {
+            arrivalsPending.delete(stopId)
+        }
 
-try {
-const res = await fetch(`${API}/virtual-board/${stopId}?limit=20`)
-if (res.ok) {
-const data = await res.json()
-const departures = Array.isArray(data)
-    ? data
-    : (Array.isArray(data?.departures) ? data.departures : (Array.isArray(data?.data) ? data.data : []));
-arrivalsCache[stopId] = departures
-}
-} catch {}
-
-await delay(500)
-}
-
-
+        // 500 ms = at most 120 requests/minute, below upstream's 180/minute cap.
+        await delay(500)
+    }
 }
 
 // =======================
@@ -271,7 +289,7 @@ if (!stopsCache.length) return
 
 
 const batch = normalizedStops.slice(currentIndex, currentIndex + BATCH_SIZE)
-for (const stop of batch) enqueue(stop.boardId || stop.id)
+for (const stop of batch) enqueue(stop.boardId || stop.id).catch(() => {})
 currentIndex += BATCH_SIZE
 if (currentIndex >= normalizedStops.length) currentIndex = 0
 
@@ -371,19 +389,27 @@ app.get("/stops", (req, res) => {
 res.json(stopsCache)
 })
 
-app.get("/arrivals/:stopId", (req, res) => {
-const requestedId = String(req.params.stopId)
-const internalStopId = stopIdByBoardId[requestedId] || requestedId
-const stop = stopsById[internalStopId]
-const boardId = stop?.boardId || requestedId
+app.get("/arrivals/:stopId", async (req, res) => {
+    const requestedId = String(req.params.stopId)
 
-if (!arrivalsCache[boardId]) enqueue(boardId)
+    // Accept either the public stop ID or the physical virtual-board ID.
+    const internalStopId = stopIdByBoardId[requestedId] || requestedId
+    const stop = stopsById[internalStopId]
+    const boardId = String(stop?.boardId || requestedId)
 
-res.json(arrivalsCache[boardId] || [])
-
-
-
-
+    try {
+        // Wait for the upstream response on a cache miss/stale entry.
+        // Concurrent callers for the same boardId share one upstream request.
+        const departures = await enqueue(boardId)
+        return res.json(departures)
+    } catch (e) {
+        // Do not disguise an upstream failure as a valid empty-arrivals result.
+        return res.status(502).json({
+            error: "Неуспешно зареждане на пристигащите от LiveTransport",
+            boardId,
+            details: e.message
+        })
+    }
 })
 
 app.get("/vehicles", (req, res) => {
