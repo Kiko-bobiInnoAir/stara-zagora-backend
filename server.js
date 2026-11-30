@@ -41,6 +41,9 @@ let vehiclesCache = []
 const vehicleFeedDiagnostics = {
     lastMessageAt: null,
     lastMessageError: null,
+    lastFrameIsBinary: null,
+    lastFrameBytes: null,
+    lastFrameGzip: null,
     topLevelType: null,
     topLevelKeys: [],
     vehiclesPayloadType: null,
@@ -351,21 +354,41 @@ if (currentIndex >= normalizedStops.length) currentIndex = 0
 // WS GPS
 // =======================
 function decodeWSMessage(message) {
-    let payload = Buffer.isBuffer(message) ? message : Buffer.from(message);
-    if (!payload.length) throw new Error("empty WebSocket message");
-
-    // The feed has been observed sending gzip-compressed JSON. Accept the
-    // common compression wrappers without treating compressed bytes as JSON.
-    const isGzip = payload.length >= 2 && payload[0] === 0x1f && payload[1] === 0x8b;
-    const isZlib = payload.length >= 2 && payload[0] === 0x78;
-    if (isGzip) payload = zlib.gunzipSync(payload);
-    else if (isZlib) {
-        try { payload = zlib.inflateSync(payload); }
-        catch (_) { payload = zlib.inflateRawSync(payload); }
+    // ws may expose RawData as Buffer, ArrayBuffer, or an array of Buffers.
+    let payload;
+    if (Buffer.isBuffer(message)) {
+        payload = message;
+    } else if (Array.isArray(message)) {
+        payload = Buffer.concat(message.map(part =>
+            Buffer.isBuffer(part) ? part : Buffer.from(part)
+        ));
+    } else if (message instanceof ArrayBuffer) {
+        payload = Buffer.from(message);
+    } else if (ArrayBuffer.isView(message)) {
+        payload = Buffer.from(message.buffer, message.byteOffset, message.byteLength);
+    } else {
+        payload = Buffer.from(message);
     }
 
-    let text = payload.toString("utf8").replace(/^\uFEFF/, "").trim();
-    // Some upstream messages are JSON strings containing JSON.
+    if (!payload.length) throw new Error("empty WebSocket message");
+
+    // LiveTransport's binary frames are GZIP-compressed JSON (1F 8B).
+    // Also accept zlib/deflate wrappers for future upstream variants.
+    const isGzip = payload.length >= 2 && payload[0] === 0x1f && payload[1] === 0x8b;
+    const isZlib = payload.length >= 2 && payload[0] === 0x78;
+    if (isGzip) {
+        payload = zlib.gunzipSync(payload);
+    } else if (isZlib) {
+        try {
+            payload = zlib.inflateSync(payload);
+        } catch (_) {
+            payload = zlib.inflateRawSync(payload);
+        }
+    }
+
+    const text = payload.toString("utf8").replace(/^\uFEFF/, "").trim();
+    if (!text) throw new Error("WebSocket payload decoded to empty text");
+
     let parsed = JSON.parse(text);
     if (typeof parsed === "string") parsed = JSON.parse(parsed);
     return parsed;
@@ -385,6 +408,17 @@ function extractVehicleRows(parsed) {
 
     const rows = [];
     const visited = new Set();
+
+    // Confirmed LiveTransport v3 envelope: { timestamp, version, vehicles: [...] }.
+    // Prefer this exact field so unrelated nested arrays are never mistaken for vehicles.
+    if (Array.isArray(parsed.vehicles)) {
+        return parsed.vehicles.filter(isVehicleRow);
+    }
+    if (parsed.vehicles && typeof parsed.vehicles === "object") {
+        const values = Object.values(parsed.vehicles);
+        const directRows = values.filter(isVehicleRow);
+        if (directRows.length) return directRows;
+    }
 
     function visit(value, depth = 0) {
         if (value == null || depth > 8) return;
