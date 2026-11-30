@@ -122,21 +122,21 @@ function localizedStopName(name) {
     return name?.bg || name?.en || "";
 }
 
-// Each upstream row can represent the same physical stop on a different
-// line. Use boardId as the physical stop identity for polling, while keeping
-// the untouched upstream payload available at /stops for older app builds.
+// The first field in each upstream row is the stop ID used by the public
+// stop page and virtual-board endpoint. raw[6] is retained as a legacy
+// fallback only; it must not collapse different stops into one physical stop.
 function uniquePhysicalStops(rows) {
-    const byBoard = new Map();
+    const byStopId = new Map();
     for (const stop of rows) {
-        if (!stop?.id || !stop?.boardId) continue;
-        const key = String(stop.boardId);
-        const old = byBoard.get(key);
+        if (!stop?.id) continue;
+        const key = String(stop.id);
+        const old = byStopId.get(key);
         // Prefer a record with a usable localized name and coordinates.
         const score = (localizedStopName(stop.name) ? 1 : 0) + (stop.geo?.coords?.length === 2 ? 2 : 0);
         const oldScore = old ? (localizedStopName(old.name) ? 1 : 0) + (old.geo?.coords?.length === 2 ? 2 : 0) : -1;
-        if (!old || score > oldScore) byBoard.set(key, stop);
+        if (!old || score > oldScore) byStopId.set(key, stop);
     }
-    return [...byBoard.values()];
+    return [...byStopId.values()];
 }
 
 // The live API currently returns arrivals as positional tuples, not objects.
@@ -190,11 +190,20 @@ async function loadStops() {
 
         stopsById = {}
         stopIdByBoardId = {}
+        const ambiguousBoardIds = new Set();
         for (const stop of normalizedStops) {
             stopsById[stop.id] = stop;
-            if (stop.boardId) stopIdByBoardId[stop.boardId] = stop.id;
+            // Keep legacy boardId lookup only when it maps to exactly one stop.
+            if (stop.boardId) {
+                if (stopIdByBoardId[stop.boardId] && stopIdByBoardId[stop.boardId] !== stop.id) {
+                    ambiguousBoardIds.add(stop.boardId);
+                } else if (!ambiguousBoardIds.has(stop.boardId)) {
+                    stopIdByBoardId[stop.boardId] = stop.id;
+                }
+            }
         }
-        console.log(`🚌 Upstream rows: ${stopsCache.length}; unique physical stops by boardId: ${normalizedStops.length}`);
+        for (const id of ambiguousBoardIds) delete stopIdByBoardId[id];
+        console.log(`🚌 Upstream rows: ${allRawStops.length}; unique stops by stop ID: ${normalizedStops.length}`);
 
         // Current API uses "routes", not "lines".
         linesById = {}
@@ -226,8 +235,9 @@ async function loadStops() {
 const requestQueue = []
 let isProcessing = false
 
-function enqueue(stopId, force = false) {
+function enqueue(stopId, force = false, fallbackId = null) {
     const key = String(stopId)
+    const fallback = fallbackId != null && String(fallbackId) !== key ? String(fallbackId) : null;
     const cached = arrivalsCache[key]
     const fresh = cached && Date.now() - (arrivalsFetchedAt[key] || 0) < ARRIVALS_CACHE_TTL
 
@@ -235,7 +245,7 @@ function enqueue(stopId, force = false) {
     if (arrivalsPending.has(key)) return arrivalsPending.get(key)
 
     const promise = new Promise((resolve, reject) => {
-        requestQueue.push({ stopId: key, resolve, reject })
+        requestQueue.push({ stopId: key, fallbackId: fallback, resolve, reject })
     })
     arrivalsPending.set(key, promise)
     return promise
@@ -252,10 +262,18 @@ async function processQueue() {
         }
 
         const job = requestQueue.shift()
-        const { stopId } = job
+        const { stopId, fallbackId } = job
         try {
-            const res = await fetch(`${API}/virtual-board/${encodeURIComponent(stopId)}?limit=20`)
-            if (!res.ok) throw new Error(`LiveTransport virtual-board ${stopId}: HTTP ${res.status}`)
+            // First use the actual stop ID (the ID visible in /#/.../stop/{id}).
+            // Older upstream rows may also contain a legacy board ID at raw[6];
+            // try it only if the primary stop ID returns 404.
+            let res = await fetch(`${API}/virtual-board/${encodeURIComponent(stopId)}?limit=20`)
+            let usedId = stopId;
+            if (res.status === 404 && fallbackId) {
+                res = await fetch(`${API}/virtual-board/${encodeURIComponent(fallbackId)}?limit=20`);
+                usedId = fallbackId;
+            }
+            if (!res.ok) throw new Error(`LiveTransport virtual-board ${usedId}: HTTP ${res.status}`)
 
             const data = await res.json()
             const departures = Array.isArray(data)
@@ -267,7 +285,7 @@ async function processQueue() {
             arrivalsFetchedAt[stopId] = Date.now()
             job.resolve(departures)
         } catch (e) {
-            console.log(`Arrivals error for boardId ${stopId}:`, e.message)
+            console.log(`Arrivals error for stopId ${stopId}${fallbackId ? ` (fallback ${fallbackId})` : ""}:`, e.message)
             job.reject(e)
         } finally {
             arrivalsPending.delete(stopId)
@@ -289,7 +307,7 @@ if (!stopsCache.length) return
 
 
 const batch = normalizedStops.slice(currentIndex, currentIndex + BATCH_SIZE)
-for (const stop of batch) enqueue(stop.boardId || stop.id).catch(() => {})
+for (const stop of batch) enqueue(stop.id, false, stop.boardId).catch(() => {})
 currentIndex += BATCH_SIZE
 if (currentIndex >= normalizedStops.length) currentIndex = 0
 
@@ -392,21 +410,23 @@ res.json(stopsCache)
 app.get("/arrivals/:stopId", async (req, res) => {
     const requestedId = String(req.params.stopId)
 
-    // Accept either the public stop ID or the physical virtual-board ID.
-    const internalStopId = stopIdByBoardId[requestedId] || requestedId
-    const stop = stopsById[internalStopId]
-    const boardId = String(stop?.boardId || requestedId)
+    // Prefer exact public stop ID. A legacy boardId alias is accepted only
+    // when it maps unambiguously to one stop.
+    const stop = stopsById[requestedId] || stopsById[stopIdByBoardId[requestedId]]
+    const upstreamStopId = String(stop?.id || requestedId)
+    const fallbackBoardId = stop?.boardId || null
 
     try {
         // Wait for the upstream response on a cache miss/stale entry.
         // Concurrent callers for the same boardId share one upstream request.
-        const departures = await enqueue(boardId)
+        const departures = await enqueue(upstreamStopId, false, fallbackBoardId)
         return res.json(departures)
     } catch (e) {
         // Do not disguise an upstream failure as a valid empty-arrivals result.
         return res.status(502).json({
             error: "Неуспешно зареждане на пристигащите от LiveTransport",
-            boardId,
+            stopId: upstreamStopId,
+            fallbackBoardId,
             details: e.message
         })
     }
