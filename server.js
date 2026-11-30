@@ -37,6 +37,17 @@ const arrivalsFetchedAt = {}
 const arrivalsPending = new Map()
 const ARRIVALS_CACHE_TTL = 20000
 let vehiclesCache = []
+// Last WebSocket frame diagnostics: used to verify the upstream feed shape.
+const vehicleFeedDiagnostics = {
+    lastMessageAt: null,
+    lastMessageError: null,
+    topLevelType: null,
+    topLevelKeys: [],
+    parsedRows: 0,
+    cityRows: 0,
+    bdzRows: 0,
+    sampleRows: []
+}
 
 let ws = null
 let isWSConnected = false
@@ -364,32 +375,48 @@ function isVehicleRow(value) {
 }
 
 function extractVehicleRows(parsed) {
-    if (!parsed || typeof parsed !== "object") return [];
-    const root = parsed.vehicles ?? parsed.data ?? parsed.items ?? parsed.features ?? parsed;
+    if (parsed == null || typeof parsed !== "object") return [];
+
     const rows = [];
-    const seen = new Set();
+    const visited = new Set();
+
     function visit(value, depth = 0) {
-        if (value == null || depth > 6) return;
+        if (value == null || depth > 8) return;
+
         if (Array.isArray(value)) {
-            if (isVehicleRow(value)) { rows.push(value); return; }
+            // A positional vehicle tuple starts with its vehicle ID.
+            // Do not descend into a recognized tuple: its nested metadata
+            // arrays are not separate vehicles.
+            if (isVehicleRow(value)) {
+                rows.push(value);
+                return;
+            }
             for (const item of value) visit(item, depth + 1);
             return;
         }
-        if (typeof value !== "object") return;
+
+        if (typeof value !== "object" || visited.has(value)) return;
+        visited.add(value);
+
         if (value.type === "Feature" && value.properties) {
             const feature = { ...value.properties, geometry: value.geometry };
             if (isVehicleRow(feature)) rows.push(feature);
             else visit(value.properties, depth + 1);
             return;
         }
-        if (isVehicleRow(value)) { rows.push(value); return; }
-        if (seen.has(value)) return;
-        seen.add(value);
-        for (const [key, child] of Object.entries(value)) {
-            if (!["timestamp", "version", "type"].includes(key)) visit(child, depth + 1);
+
+        if (isVehicleRow(value)) {
+            rows.push(value);
+            return;
         }
+
+        // Walk every property instead of assuming the feed always uses
+        // the same wrapper key (vehicles/data/items/features).
+        for (const child of Object.values(value)) visit(child, depth + 1);
     }
-    visit(root);
+
+    visit(parsed);
+
     const byId = new Map();
     for (const row of rows) {
         const id = vehicleKey(row);
@@ -433,7 +460,7 @@ function isBdzVehicle(vehicle) {
 
 function vehiclePosition(vehicle) {
     if (Array.isArray(vehicle)) {
-        const coords = vehicle[6];
+        const coords = vehicle[8];
         if (Array.isArray(coords) && coords.length >= 2) {
             const lat = Number(coords[0]), lon = Number(coords[1]);
             if (Number.isFinite(lat) && Number.isFinite(lon)) return { lat, lon };
@@ -481,30 +508,51 @@ function connectWS() {
             const parsed = decodeWSMessage(msg);
             const allRows = extractVehicleRows(parsed);
             const bdzRows = allRows.filter(isBdzVehicle);
-            const rows = allRows.filter(vehicle => !isBdzVehicle(vehicle));
+            // This feed contains Stara Zagora city vehicles and BDZ trains.
+            // BDZ positional tuples have the explicit "bdz" marker in raw[3];
+            // city vehicles (e.g. "36-11" in raw[3]) are retained unchanged.
+            const cityRows = allRows.filter(vehicle => !isBdzVehicle(vehicle));
+
+            vehicleFeedDiagnostics.lastMessageAt = new Date().toISOString();
+            vehicleFeedDiagnostics.lastMessageError = null;
+            vehicleFeedDiagnostics.topLevelType = Array.isArray(parsed) ? "array" : typeof parsed;
+            vehicleFeedDiagnostics.topLevelKeys = parsed && !Array.isArray(parsed) && typeof parsed === "object"
+                ? Object.keys(parsed).slice(0, 30) : [];
+            vehicleFeedDiagnostics.parsedRows = allRows.length;
+            vehicleFeedDiagnostics.cityRows = cityRows.length;
+            vehicleFeedDiagnostics.bdzRows = bdzRows.length;
+            vehicleFeedDiagnostics.sampleRows = allRows.slice(0, 5).map(row => ({
+                id: vehicleKey(row),
+                rowType: Array.isArray(row) ? "tuple" : "object",
+                marker: Array.isArray(row) ? row[3] : (row.operator ?? row.network ?? row.city ?? null),
+                isBdz: isBdzVehicle(row)
+            }));
+
             if (bdzRows.length) {
-                console.log(`🚆 Filtered ${bdzRows.length} BDZ train rows from combined WebSocket feed`);
+                console.log(`🚆 Excluded ${bdzRows.length} BDZ trains; retained ${cityRows.length} city vehicles`);
             }
-            if (rows.length) {
-                // Keep only non-BDZ vehicles in the public cache. Preserve
-                // partial city-bus updates by merging the latest rows.
+
+            if (cityRows.length) {
+                // Cache ONLY rows without the BDZ marker. Preserve partial
+                // updates while ensuring no train can remain in the cache.
                 const merged = new Map(vehiclesCache
                     .filter(v => !isBdzVehicle(v))
                     .map(v => [vehicleKey(v), v]).filter(([k]) => k));
-                for (const vehicle of rows) {
+                for (const vehicle of cityRows) {
                     const key = vehicleKey(vehicle);
                     if (key) merged.set(key, vehicle);
                 }
                 vehiclesCache = [...merged.values()];
-                console.log(`📍 WebSocket vehicle update: ${rows.length} rows; cached: ${vehiclesCache.length}`);
+                console.log(`🚌 City vehicle update: ${cityRows.length} rows; cached city vehicles: ${vehiclesCache.length}`);
             } else {
-                const vehiclePayload = parsed && typeof parsed === "object" ? parsed.vehicles : undefined;
-                const shape = vehiclePayload == null
-                    ? "vehicles field missing/null"
-                    : `vehicles type=${Array.isArray(vehiclePayload) ? "array" : typeof vehiclePayload}; keys=${Object.keys(vehiclePayload).slice(0, 12).join(",")}; sample=${JSON.stringify(vehiclePayload).slice(0, 700)}`;
-                console.log("ℹ️ WebSocket message has no recognizable vehicle rows; top-level:", Array.isArray(parsed) ? "array" : Object.keys(parsed || {}).slice(0, 12).join(","), "|", shape);
+                console.log("⚠️ WebSocket frame parsed but contained no city vehicle rows; parsed rows:", allRows.length,
+                    "BDZ rows:", bdzRows.length,
+                    "top-level:", vehicleFeedDiagnostics.topLevelType,
+                    vehicleFeedDiagnostics.topLevelKeys);
             }
         } catch (e) {
+            vehicleFeedDiagnostics.lastMessageAt = new Date().toISOString();
+            vehicleFeedDiagnostics.lastMessageError = e.message;
             console.log("WS parse/decompression error:", e.message);
         }
     });
@@ -580,7 +628,25 @@ app.get("/arrivals/:stopId", async (req, res) => {
 })
 
 app.get("/vehicles", (req, res) => {
+    // Final safety filter: the public endpoint never returns BDZ trains.
     res.json(vehiclesCache.filter(vehicle => !isBdzVehicle(vehicle)))
+})
+
+app.get("/vehicles/diagnostic", (req, res) => {
+    const cityVehicles = vehiclesCache.filter(vehicle => !isBdzVehicle(vehicle));
+    const bdzInCache = vehiclesCache.filter(isBdzVehicle).length;
+    res.json({
+        wsConnected: isWSConnected,
+        cacheTotal: vehiclesCache.length,
+        cityVehicles: cityVehicles.length,
+        bdzInCache,
+        feed: vehicleFeedDiagnostics,
+        sampleCityVehicles: cityVehicles.slice(0, 5).map(vehicle => ({
+            id: vehicleKey(vehicle),
+            gps: vehiclePosition(vehicle),
+            raw: vehicle
+        }))
+    });
 })
 
 app.get("/health", (req, res) => {

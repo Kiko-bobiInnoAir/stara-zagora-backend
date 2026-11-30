@@ -1,28 +1,22 @@
-STARA ZAGORA BACKEND - PATCH
+STARA ZAGORA BACKEND — CITY VEHICLES ONLY PATCH
 
-Included:
-- server.js: patched backend
-- package.json: minimal runtime dependencies
+This version keeps the existing upstream API and WebSocket URLs, queue,
+arrivals logic, and route/trip logic.
 
-What changed:
-1. Deduplicates route-specific stop rows by boardId so one physical stop is polled once.
-2. Keeps the original positional-array stop format expected by the Android app.
-3. Merges line-key lists from duplicate rows into the retained stop row.
-4. Accepts both array and object response formats from /virtual-board.
-5. Normalizes positional arrival tuples internally for LiveTracking while /arrivals still returns raw arrivals.
-6. Logs upstream row count and unique physical-stop count at startup.
-7. Removes the verbose full-trip JSON dump from the live endpoint.
-
-Important:
-- The patch does not modify the Livetransport upstream server.
-- routes.json remains optional, as in the current backend.
-- The exact number of unique boardIds is determined at runtime and printed in Render logs.
-- Railway objects are NOT deleted based on their names. The backend deduplicates by boardId only; a reliable railway-vs-bus classification needs an authoritative field from the upstream payload.
+Changes:
+1. Filters BDZ train tuples using the confirmed marker: raw[3] contains "bdz".
+   City vehicle tuples (for example raw[3] = "36-11") are retained.
+2. Makes WebSocket row extraction traverse the actual parsed message tree,
+   rather than relying on one fixed wrapper property.
+3. Adds GET /vehicles/diagnostic with WebSocket state, last frame shape,
+   parsed/city/BDZ counts, and sample retained city records.
+4. Corrects GPS tuple coordinates to raw[8], matching the observed feed rows.
+5. GET /vehicles returns only rows without the BDZ marker.
 
 Deploy:
-1. Back up the current GitHub repository.
-2. Replace the repository server.js with this server.js.
-3. Keep any existing routes.json and other data files.
-4. Commit and push to main; Render should auto-deploy.
-5. Check logs for: "Upstream rows: ...; unique physical stops by boardId: ...".
-6. Test /stops, /arrivals/<boardId>, /vehicles and /liveTracking.
+- Replace the repository's server.js with this server.js.
+- Commit/push and wait for Render deployment to finish.
+- Check /vehicles/diagnostic first.
+- Then check /vehicles. It should contain city transport vehicles only.
+
+Do not replace API/WS URLs or change environment variables for this patch.
