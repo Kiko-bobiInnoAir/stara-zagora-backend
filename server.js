@@ -167,33 +167,45 @@ async function loadStops() {
             throw new Error("Unexpected /data format: stops array missing")
         }
 
-        // Deduplicate route-specific rows into one physical stop per boardId.
-        // Keep the original positional-array shape expected by Android clients.
+        // Keep only Stara Zagora urban-transport rows. The upstream feed now
+        // also contains BDZ rows (city field is "bdz").
         const allRawStops = data.stops;
-        const allNormalizedStops = allRawStops.map(normalizeStop).filter(s => s && s.id);
+        const cityRows = allRawStops.filter(raw => {
+            if (Array.isArray(raw)) return String(raw[1] || "").toLowerCase() === "stara-zagora";
+            if (raw && typeof raw === "object") {
+                const city = raw.city ?? raw.operator ?? raw.network;
+                return String(city || "").toLowerCase() === "stara-zagora";
+            }
+            return false;
+        });
+
+        const allNormalizedStops = cityRows.map(normalizeStop).filter(s => s && s.id);
         normalizedStops = uniquePhysicalStops(allNormalizedStops);
-        const rawByBoard = new Map();
+
+        // IMPORTANT: stop IDs (raw[0]) are the public IDs used by /stop/{id}
+        // and /virtual-board/{id}. boardId/raw[6] is only a fallback and is
+        // not unique; never use it as the output-map key.
+        const rawByStopId = new Map();
         for (const stop of normalizedStops) {
             const raw = Array.isArray(stop.raw) ? stop.raw.slice() : stop.raw;
             if (Array.isArray(raw)) {
                 const lineKeys = new Set();
                 for (const candidate of allNormalizedStops) {
-                    if (candidate.boardId === stop.boardId && Array.isArray(candidate.raw?.[7])) {
+                    if (candidate.id === stop.id && Array.isArray(candidate.raw?.[7])) {
                         candidate.raw[7].forEach(k => lineKeys.add(String(k)));
                     }
                 }
                 if (lineKeys.size) raw[7] = [...lineKeys];
             }
-            rawByBoard.set(stop.boardId, raw);
+            rawByStopId.set(stop.id, raw);
         }
-        stopsCache = [...rawByBoard.values()];
+        stopsCache = [...rawByStopId.values()];
 
-        stopsById = {}
-        stopIdByBoardId = {}
+        stopsById = {};
+        stopIdByBoardId = {};
         const ambiguousBoardIds = new Set();
         for (const stop of normalizedStops) {
             stopsById[stop.id] = stop;
-            // Keep legacy boardId lookup only when it maps to exactly one stop.
             if (stop.boardId) {
                 if (stopIdByBoardId[stop.boardId] && stopIdByBoardId[stop.boardId] !== stop.id) {
                     ambiguousBoardIds.add(stop.boardId);
@@ -203,29 +215,33 @@ async function loadStops() {
             }
         }
         for (const id of ambiguousBoardIds) delete stopIdByBoardId[id];
-        console.log(`🚌 Upstream rows: ${allRawStops.length}; unique stops by stop ID: ${normalizedStops.length}`);
+
+        console.log(`🚌 Upstream rows: ${allRawStops.length}; Stara Zagora rows: ${cityRows.length}; unique city stops by stop ID: ${normalizedStops.length}; excluded non-city rows: ${allRawStops.length - cityRows.length}`);
 
         // Current API uses "routes", not "lines".
-        linesById = {}
+        linesById = {};
         const upstreamLines = Array.isArray(data.routes) ? data.routes :
-            (Array.isArray(data.lines) ? data.lines : [])
+            (Array.isArray(data.lines) ? data.lines : []);
 
         for (const line of upstreamLines) {
+            // Only keep city transport route rows when a city/operator field exists.
             if (Array.isArray(line)) {
-                const lineId = String(line[5] ?? line[0] ?? "")
-                if (lineId) linesById[lineId] = { id: lineId, name: line[5] ?? lineId, raw: line }
-                // Some endpoints identify a route by its route key (e.g. 20-3).
-                if (line[0] != null) linesById[String(line[0])] = { id: String(line[0]), name: line[5] ?? line[0], raw: line }
+                if (line[1] != null && String(line[1]).toLowerCase() !== "stara-zagora") continue;
+                const lineId = String(line[5] ?? line[0] ?? "");
+                if (lineId) linesById[lineId] = { id: lineId, name: line[5] ?? lineId, raw: line };
+                if (line[0] != null) linesById[String(line[0])] = { id: String(line[0]), name: line[5] ?? line[0], raw: line };
             } else if (line && typeof line === "object") {
-                const lineId = String(line.id ?? "")
-                if (lineId) linesById[lineId] = line
+                const city = line.city ?? line.operator ?? line.network;
+                if (city != null && String(city).toLowerCase() !== "stara-zagora") continue;
+                const lineId = String(line.id ?? "");
+                if (lineId) linesById[lineId] = line;
             }
         }
 
-        console.log(`✅ Loaded ${normalizedStops.length} stops and ${Object.keys(linesById).length} line keys`)
+        console.log(`✅ Loaded ${normalizedStops.length} Stara Zagora stops and ${Object.keys(linesById).length} line keys`);
     } catch (e) {
         // Do not erase a previously valid cache if a temporary request fails.
-        console.log("Stops load error:", e.message)
+        console.log("Stops load error:", e.message);
     }
 }
 
@@ -317,62 +333,99 @@ if (currentIndex >= normalizedStops.length) currentIndex = 0
 // =======================
 // WS GPS
 // =======================
-function connectWS() {
-if (isWSConnected) return
+function decodeWSMessage(message) {
+    let payload = Buffer.isBuffer(message) ? message : Buffer.from(message);
+    if (!payload.length) throw new Error("empty WebSocket message");
 
-
-ws = new WebSocket(WS_URL)
-
-ws.on("open", () => {
-isWSConnected = true
-})
-
-ws.on("message", (msg) => {
-    try {
-        // ws normally supplies a Buffer. The upstream feed may wrap its
-        // JSON payload in a GZIP stream (magic bytes 1F 8B 08).
-        let payload = Buffer.isBuffer(msg)
-            ? msg
-            : Buffer.from(msg)
-
-        if (
-            payload.length >= 3 &&
-            payload[0] === 0x1f &&
-            payload[1] === 0x8b &&
-            payload[2] === 0x08
-        ) {
-            payload = zlib.gunzipSync(payload)
-        }
-
-        const parsed = JSON.parse(payload.toString("utf8"))
-
-        if (Array.isArray(parsed)) {
-            vehiclesCache = parsed
-        } else if (Array.isArray(parsed?.data)) {
-            vehiclesCache = parsed.data
-        } else if (Array.isArray(parsed?.vehicles)) {
-            vehiclesCache = parsed.vehicles
-        } else {
-            vehiclesCache = Object.values(parsed || {})
-                .filter(v => Array.isArray(v))
-                .flat()
-        }
-    } catch (e) {
-        console.log("WS parse/decompression error:", e.message)
+    // The feed has been observed sending gzip-compressed JSON. Accept the
+    // common compression wrappers without treating compressed bytes as JSON.
+    const isGzip = payload.length >= 2 && payload[0] === 0x1f && payload[1] === 0x8b;
+    const isZlib = payload.length >= 2 && payload[0] === 0x78;
+    if (isGzip) payload = zlib.gunzipSync(payload);
+    else if (isZlib) {
+        try { payload = zlib.inflateSync(payload); }
+        catch (_) { payload = zlib.inflateRawSync(payload); }
     }
-})
 
-ws.on("close", () => {
-isWSConnected = false
-setTimeout(connectWS, 3000)
-})
+    let text = payload.toString("utf8").replace(/^\uFEFF/, "").trim();
+    // Some upstream messages are JSON strings containing JSON.
+    let parsed = JSON.parse(text);
+    if (typeof parsed === "string") parsed = JSON.parse(parsed);
+    return parsed;
+}
 
-ws.on("error", () => {
-isWSConnected = false
-ws.close()
-})
+function extractVehicleRows(parsed) {
+    if (Array.isArray(parsed)) return parsed;
+    if (!parsed || typeof parsed !== "object") return [];
 
+    for (const key of ["vehicles", "data", "items", "features"]) {
+        if (Array.isArray(parsed[key])) return parsed[key];
+        if (parsed[key] && typeof parsed[key] === "object") {
+            const nested = Object.values(parsed[key]);
+            if (nested.length) return nested;
+        }
+    }
 
+    // Some feed versions send a dictionary keyed by vehicle ID.
+    const values = Object.values(parsed);
+    const arrays = values.filter(Array.isArray);
+    if (arrays.length) return arrays.flat();
+    const objects = values.filter(v => v && typeof v === "object");
+    return objects;
+}
+
+function vehicleKey(vehicle) {
+    if (Array.isArray(vehicle)) return String(vehicle[0] || "");
+    return String(vehicle?.id ?? vehicle?.vehicleId ?? vehicle?.vehicle_id ?? "");
+}
+
+function connectWS() {
+    if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) return;
+
+    console.log("🔌 Connecting LiveTransport WebSocket...");
+    ws = new WebSocket(WS_URL, {
+        perMessageDeflate: true,
+        handshakeTimeout: 15000
+    });
+
+    ws.on("open", () => {
+        isWSConnected = true;
+        console.log("🟢 LiveTransport WebSocket connected");
+    });
+
+    ws.on("message", (msg) => {
+        try {
+            const parsed = decodeWSMessage(msg);
+            const rows = extractVehicleRows(parsed);
+            if (rows.length) {
+                // Keep the latest known position when the feed sends partial
+                // updates instead of a complete vehicle snapshot.
+                const merged = new Map(vehiclesCache.map(v => [vehicleKey(v), v]).filter(([k]) => k));
+                for (const vehicle of rows) {
+                    const key = vehicleKey(vehicle);
+                    if (key) merged.set(key, vehicle);
+                }
+                vehiclesCache = [...merged.values()];
+                console.log(`📍 WebSocket vehicle update: ${rows.length} rows; cached: ${vehiclesCache.length}`);
+            } else {
+                console.log("ℹ️ WebSocket message received but no vehicle rows found; top-level:", Array.isArray(parsed) ? "array" : Object.keys(parsed || {}).slice(0, 12).join(","));
+            }
+        } catch (e) {
+            console.log("WS parse/decompression error:", e.message);
+        }
+    });
+
+    ws.on("close", (code, reason) => {
+        isWSConnected = false;
+        console.log(`🔴 LiveTransport WebSocket closed: ${code} ${String(reason || "")}`);
+        setTimeout(connectWS, 3000);
+    });
+
+    ws.on("error", (e) => {
+        isWSConnected = false;
+        console.log("LiveTransport WebSocket error:", e.message);
+        // close event performs the reconnect
+    });
 }
 
 // =======================
@@ -433,7 +486,19 @@ app.get("/arrivals/:stopId", async (req, res) => {
 })
 
 app.get("/vehicles", (req, res) => {
-res.json(vehiclesCache)
+    res.json(vehiclesCache)
+})
+
+app.get("/health", (req, res) => {
+    res.json({
+        ok: true,
+        wsConnected: isWSConnected,
+        vehicleCount: vehiclesCache.length,
+        stopCount: stopsCache.length,
+        lineKeyCount: Object.keys(linesById).length,
+        arrivalsCached: Object.keys(arrivalsCache).length,
+        timestamp: new Date().toISOString()
+    })
 })
 app.get("/routes", (req, res) => {
 res.json(routes)
