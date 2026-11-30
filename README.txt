@@ -1,23 +1,16 @@
-StaraZagoraSpeech — City-only WebSocket parser patch
+Stara Zagora Speech – WebSocket diagnostic patch
 
-Replace the existing server.js with this server.js.
+Replace the existing server.js with this server.js, commit it to the same GitHub repository, and deploy the latest commit on Render.
 
-What changed:
-- Handles WebSocket RawData delivered as Buffer, Buffer[], ArrayBuffer, or typed-array view.
-- Decodes GZIP-compressed LiveTransport JSON frames (GZIP signature 1F 8B).
-- Reads the confirmed LiveTransport v3 envelope directly from parsed.vehicles.
-- Keeps only city fleet IDs 3/* (buses) and 11/* (trolleybuses).
-- Retains GPS coordinates from tuple index 8.
-- Adds diagnostics for binary frame flag, frame byte length, and GZIP signature.
+This patch does not change the upstream API URL, WebSocket URL, request queue, stops, arrivals, route logic, or Android endpoints.
 
-What was not changed:
-- API and WebSocket URLs.
-- Stops, arrivals, request queue, 500 ms queue spacing, trip handling, routes, or Android endpoints.
+It adds transport-level diagnostics for every WebSocket frame:
+- lastFrameIsBinary / lastFrameBytes / lastFrameGzip
+- framesReceived
+- emptyVehicleFrames
+- nonEmptyVehicleFrames
+- lastNonEmptyFrameAt / lastNonEmptyVehicleCount
 
-Validation performed:
-- node --check server.js passed.
-- The supplied GZIP Base64 frame decoded to LiveTransport v3 JSON.
-- Test result from that exact frame: 139 total rows; 45 buses (3/*); 10 trolleybuses (11/*); 84 BDZ trains; all 55 city vehicles have GPS coordinates at tuple index 8.
+After deployment, open /vehicles/diagnostic. If vehiclesPayloadLength remains 0 and nonEmptyVehicleFrames remains 0, the upstream connection is delivering only empty vehicle snapshots to this server. If nonEmptyVehicleFrames increases but cityRows stays 0, the sampleRows and vehiclesPayloadSample fields will show the actual row shape to fix next.
 
-Deploy this file to Render, then inspect /vehicles/diagnostic and /vehicles.
-This local validation does not claim the Render deployment has been tested.
+Local validation: node --check passed. Render deployment and live upstream behavior have not been independently verified by this patch.

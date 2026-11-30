@@ -44,6 +44,11 @@ const vehicleFeedDiagnostics = {
     lastFrameIsBinary: null,
     lastFrameBytes: null,
     lastFrameGzip: null,
+    framesReceived: 0,
+    emptyVehicleFrames: 0,
+    nonEmptyVehicleFrames: 0,
+    lastNonEmptyFrameAt: null,
+    lastNonEmptyVehicleCount: 0,
     topLevelType: null,
     topLevelKeys: [],
     vehiclesPayloadType: null,
@@ -557,9 +562,21 @@ function connectWS() {
         console.log("🟢 LiveTransport WebSocket connected");
     });
 
-    ws.on("message", (msg) => {
+    ws.on("message", (msg, isBinary) => {
+        // Record transport-level details before decoding. The ws package passes
+        // RawData plus an isBinary flag for every incoming frame.
+        let rawFrame;
+        if (Buffer.isBuffer(msg)) rawFrame = msg;
+        else if (Array.isArray(msg)) rawFrame = Buffer.concat(msg.map(part => Buffer.isBuffer(part) ? part : Buffer.from(part)));
+        else if (msg instanceof ArrayBuffer) rawFrame = Buffer.from(msg);
+        else if (ArrayBuffer.isView(msg)) rawFrame = Buffer.from(msg.buffer, msg.byteOffset, msg.byteLength);
+        else rawFrame = Buffer.from(msg);
+        vehicleFeedDiagnostics.framesReceived++;
+        vehicleFeedDiagnostics.lastFrameIsBinary = Boolean(isBinary);
+        vehicleFeedDiagnostics.lastFrameBytes = rawFrame.length;
+        vehicleFeedDiagnostics.lastFrameGzip = rawFrame.length >= 2 && rawFrame[0] === 0x1f && rawFrame[1] === 0x8b;
         try {
-            const parsed = decodeWSMessage(msg);
+            const parsed = decodeWSMessage(rawFrame);
             const allRows = extractVehicleRows(parsed);
             const cityRows = allRows.filter(isStaraZagoraCityVehicle);
             const excludedRows = allRows.filter(vehicle => !isStaraZagoraCityVehicle(vehicle));
@@ -594,6 +611,13 @@ function connectWS() {
                 vehicleFeedDiagnostics.vehiclesPayloadSample = "[unserializable payload]";
             }
             vehicleFeedDiagnostics.parsedRows = allRows.length;
+            if (Array.isArray(rawVehiclePayload) && rawVehiclePayload.length === 0) {
+                vehicleFeedDiagnostics.emptyVehicleFrames++;
+            } else if (allRows.length > 0) {
+                vehicleFeedDiagnostics.nonEmptyVehicleFrames++;
+                vehicleFeedDiagnostics.lastNonEmptyFrameAt = vehicleFeedDiagnostics.lastMessageAt;
+                vehicleFeedDiagnostics.lastNonEmptyVehicleCount = allRows.length;
+            }
             vehicleFeedDiagnostics.cityRows = cityRows.length;
             vehicleFeedDiagnostics.bdzRows = bdzRows.length;
             vehicleFeedDiagnostics.excludedNonCityRows = excludedRows.length;
