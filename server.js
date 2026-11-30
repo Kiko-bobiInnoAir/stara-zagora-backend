@@ -43,6 +43,11 @@ const vehicleFeedDiagnostics = {
     lastMessageError: null,
     topLevelType: null,
     topLevelKeys: [],
+    vehiclesPayloadType: null,
+    vehiclesPayloadIsArray: false,
+    vehiclesPayloadKeys: [],
+    vehiclesPayloadLength: null,
+    vehiclesPayloadSample: null,
     parsedRows: 0,
     cityRows: 0,
     bdzRows: 0,
@@ -518,6 +523,29 @@ function connectWS() {
             vehicleFeedDiagnostics.topLevelType = Array.isArray(parsed) ? "array" : typeof parsed;
             vehicleFeedDiagnostics.topLevelKeys = parsed && !Array.isArray(parsed) && typeof parsed === "object"
                 ? Object.keys(parsed).slice(0, 30) : [];
+            const rawVehiclePayload = parsed && typeof parsed === "object" ? parsed.vehicles : undefined;
+            vehicleFeedDiagnostics.vehiclesPayloadType = rawVehiclePayload === null ? "null" : typeof rawVehiclePayload;
+            vehicleFeedDiagnostics.vehiclesPayloadIsArray = Array.isArray(rawVehiclePayload);
+            vehicleFeedDiagnostics.vehiclesPayloadKeys = rawVehiclePayload && !Array.isArray(rawVehiclePayload) && typeof rawVehiclePayload === "object"
+                ? Object.keys(rawVehiclePayload).slice(0, 30) : [];
+            vehicleFeedDiagnostics.vehiclesPayloadLength = Array.isArray(rawVehiclePayload)
+                ? rawVehiclePayload.length
+                : (rawVehiclePayload && typeof rawVehiclePayload === "object" ? Object.keys(rawVehiclePayload).length : null);
+            // Preserve a small raw sample so the actual upstream row format can be fixed precisely.
+            // Truncation keeps the diagnostic endpoint safe to open in a browser.
+            try {
+                const rawSample = Array.isArray(rawVehiclePayload)
+                    ? rawVehiclePayload.slice(0, 3)
+                    : (rawVehiclePayload && typeof rawVehiclePayload === "object"
+                        ? Object.fromEntries(Object.entries(rawVehiclePayload).slice(0, 3))
+                        : rawVehiclePayload);
+                const serialized = JSON.stringify(rawSample);
+                vehicleFeedDiagnostics.vehiclesPayloadSample = serialized && serialized.length > 12000
+                    ? serialized.slice(0, 12000) + "…[truncated]"
+                    : (serialized ?? null);
+            } catch (_) {
+                vehicleFeedDiagnostics.vehiclesPayloadSample = "[unserializable payload]";
+            }
             vehicleFeedDiagnostics.parsedRows = allRows.length;
             vehicleFeedDiagnostics.cityRows = cityRows.length;
             vehicleFeedDiagnostics.bdzRows = bdzRows.length;
