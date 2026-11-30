@@ -333,7 +333,6 @@ const tripId = req.query.tripId
 
 try {
 
-        let vehicleId = lockedVehicles[tripId]
         let vehicleId =
             requestedVehicleId ||
             lockedVehicles[tripId]
@@ -755,4 +754,3 @@ setInterval(loadStops, 5 * 60 * 1000)
 }
 
 startServer()
-~
