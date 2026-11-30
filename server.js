@@ -407,33 +407,63 @@ function vehicleKey(vehicle) {
 }
 
 function vehiclePosition(vehicle) {
+    // Current LiveTransport WebSocket vehicle tuple:
+    // [vehicleId, lineNumber, ..., localizedRoute, ..., [lat, lon], ...]
+    // The GPS pair is at index 8. Older guesses at index 6 read a numeric
+    // field (e.g. heading/status), which caused every vehicle to be rejected.
     if (Array.isArray(vehicle)) {
-        const coords = vehicle[6];
-        if (Array.isArray(coords) && coords.length >= 2) {
-            const lat = Number(coords[0]), lon = Number(coords[1]);
-            if (Number.isFinite(lat) && Number.isFinite(lon)) return { lat, lon };
+        const candidates = [vehicle[8], vehicle[6], vehicle[7]];
+        for (const candidate of candidates) {
+            if (!Array.isArray(candidate) || candidate.length < 2) continue;
+            const lat = Number(candidate[0]);
+            const lon = Number(candidate[1]);
+            // Bulgaria coordinate sanity check prevents interpreting speed,
+            // bearing, timestamps, or other numeric tuple fields as GPS.
+            if (
+                Number.isFinite(lat) &&
+                Number.isFinite(lon) &&
+                lat >= 40 && lat <= 45 &&
+                lon >= 20 && lon <= 30
+            ) {
+                return { lat, lon };
+            }
         }
         return null;
     }
+
     if (!vehicle || typeof vehicle !== "object") return null;
     const geoJsonCoords = vehicle.geometry?.coordinates;
-    const candidates = [vehicle.position, vehicle.location, vehicle.coordinates, vehicle.coords, vehicle.geo?.coords, geoJsonCoords, vehicle.properties?.position, vehicle.properties?.location, vehicle.properties?.coordinates];
+    const candidates = [
+        vehicle.position, vehicle.location, vehicle.coordinates,
+        vehicle.coords, vehicle.geo?.coords, geoJsonCoords,
+        vehicle.properties?.position, vehicle.properties?.location,
+        vehicle.properties?.coordinates
+    ];
     for (const candidate of candidates) {
         if (Array.isArray(candidate) && candidate.length >= 2) {
             const geoJson = candidate === geoJsonCoords;
             const first = Number(candidate[0]), second = Number(candidate[1]);
             const lat = geoJson ? second : first, lon = geoJson ? first : second;
-            if (Number.isFinite(lat) && Number.isFinite(lon)) return { lat, lon };
+            if (
+                Number.isFinite(lat) && Number.isFinite(lon) &&
+                lat >= 40 && lat <= 45 && lon >= 20 && lon <= 30
+            ) return { lat, lon };
         }
         if (candidate && typeof candidate === "object") {
             const lat = Number(candidate.lat ?? candidate.latitude);
             const lon = Number(candidate.lon ?? candidate.lng ?? candidate.longitude);
-            if (Number.isFinite(lat) && Number.isFinite(lon)) return { lat, lon };
+            if (
+                Number.isFinite(lat) && Number.isFinite(lon) &&
+                lat >= 40 && lat <= 45 && lon >= 20 && lon <= 30
+            ) return { lat, lon };
         }
     }
     const lat = Number(vehicle.lat ?? vehicle.latitude ?? vehicle.properties?.lat ?? vehicle.properties?.latitude);
     const lon = Number(vehicle.lon ?? vehicle.lng ?? vehicle.longitude ?? vehicle.properties?.lon ?? vehicle.properties?.lng ?? vehicle.properties?.longitude);
-    if (Number.isFinite(lat) && Number.isFinite(lon)) return { lat, lon };
+    if (
+        Number.isFinite(lat) && Number.isFinite(lon) &&
+        lat >= 40 && lat <= 45 && lon >= 20 && lon <= 30
+    ) return { lat, lon };
     return null;
 }
 
@@ -567,6 +597,28 @@ app.get("/vehicles", (req, res) => {
     res.json(vehiclesCache)
 })
 
+// Normalized diagnostic view. It deliberately keeps the raw /vehicles
+// endpoint unchanged for compatibility with existing clients.
+app.get("/vehicles/diagnostic", (req, res) => {
+    const rows = vehiclesCache.map(raw => {
+        const position = vehiclePosition(raw)
+        return {
+            vehicleId: vehicleKey(raw),
+            lineId: Array.isArray(raw) ? String(raw[1] ?? "") : String(raw?.lineId ?? raw?.line ?? ""),
+            lat: position?.lat ?? null,
+            lon: position?.lon ?? null,
+            hasGps: !!position,
+            raw
+        }
+    })
+    res.json({
+        total: rows.length,
+        withGps: rows.filter(v => v.hasGps).length,
+        withoutGps: rows.filter(v => !v.hasGps).length,
+        vehicles: rows
+    })
+})
+
 app.get("/health", (req, res) => {
     res.json({
         ok: true,
@@ -662,7 +714,10 @@ let arrivalData = null
                 for (const rawArrival of arrivalsCache[stopId]) {
                     const a = normalizeArrival(rawArrival);
                     if (!a) continue;
-                    if (a.vehicleId && a.vehicleId.split("/").pop() === requestedVehicleId) {
+                    if (
+                        a.vehicleId &&
+                        a.vehicleId.split("/").pop() === String(requestedVehicleId).split("/").pop()
+                    ) {
 
                         arrivalData = a
 
