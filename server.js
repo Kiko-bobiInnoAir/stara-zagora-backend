@@ -40,9 +40,6 @@ let vehiclesCache = []
 
 let ws = null
 let isWSConnected = false
-let lastWSMessageAt = null
-let lastWSVehicleRows = 0
-let lastWSPayloadInfo = "no messages yet"
 
 const lockedVehicles = {}
 const lastKnownPositions = {}
@@ -406,64 +403,62 @@ function vehicleKey(vehicle) {
     return String(vehicle?.id ?? vehicle?.vehicleId ?? vehicle?.vehicle_id ?? vehicle?.vehicle ?? vehicle?.name ?? "");
 }
 
-function vehiclePosition(vehicle) {
-    // Current LiveTransport WebSocket vehicle tuple:
-    // [vehicleId, lineNumber, ..., localizedRoute, ..., [lat, lon], ...]
-    // The GPS pair is at index 8. Older guesses at index 6 read a numeric
-    // field (e.g. heading/status), which caused every vehicle to be rejected.
+// LiveTransport's combined WebSocket feed includes BDZ trains as well as
+// Stara Zagora city buses. In the positional train tuple, raw[3] is metadata
+// such as ["bv-2", "bdz", ...]. Exclude those rows before caching /vehicles.
+function isBdzVehicle(vehicle) {
     if (Array.isArray(vehicle)) {
-        const candidates = [vehicle[8], vehicle[6], vehicle[7]];
-        for (const candidate of candidates) {
-            if (!Array.isArray(candidate) || candidate.length < 2) continue;
-            const lat = Number(candidate[0]);
-            const lon = Number(candidate[1]);
-            // Bulgaria coordinate sanity check prevents interpreting speed,
-            // bearing, timestamps, or other numeric tuple fields as GPS.
-            if (
-                Number.isFinite(lat) &&
-                Number.isFinite(lon) &&
-                lat >= 40 && lat <= 45 &&
-                lon >= 20 && lon <= 30
-            ) {
-                return { lat, lon };
-            }
+        const metadata = vehicle[3];
+        return Array.isArray(metadata) &&
+            metadata.some(value => String(value).toLowerCase() === "bdz");
+    }
+    if (!vehicle || typeof vehicle !== "object") return false;
+    const direct = [
+        vehicle.operator, vehicle.network, vehicle.city, vehicle.agency,
+        vehicle.feed, vehicle.source
+    ].filter(value => value != null).map(value => String(value).toLowerCase());
+    if (direct.some(value => value === "bdz" || value.includes("bulgarian state rail"))) return true;
+    const metadata = vehicle.metadata ?? vehicle.route ?? vehicle.properties?.metadata ??
+        vehicle.properties?.route ?? vehicle.properties;
+    if (Array.isArray(metadata)) {
+        return metadata.some(value => String(value).toLowerCase() === "bdz");
+    }
+    if (metadata && typeof metadata === "object") {
+        return Object.values(metadata).some(value =>
+            typeof value === "string" && value.toLowerCase() === "bdz"
+        );
+    }
+    return false;
+}
+
+function vehiclePosition(vehicle) {
+    if (Array.isArray(vehicle)) {
+        const coords = vehicle[6];
+        if (Array.isArray(coords) && coords.length >= 2) {
+            const lat = Number(coords[0]), lon = Number(coords[1]);
+            if (Number.isFinite(lat) && Number.isFinite(lon)) return { lat, lon };
         }
         return null;
     }
-
     if (!vehicle || typeof vehicle !== "object") return null;
     const geoJsonCoords = vehicle.geometry?.coordinates;
-    const candidates = [
-        vehicle.position, vehicle.location, vehicle.coordinates,
-        vehicle.coords, vehicle.geo?.coords, geoJsonCoords,
-        vehicle.properties?.position, vehicle.properties?.location,
-        vehicle.properties?.coordinates
-    ];
+    const candidates = [vehicle.position, vehicle.location, vehicle.coordinates, vehicle.coords, vehicle.geo?.coords, geoJsonCoords, vehicle.properties?.position, vehicle.properties?.location, vehicle.properties?.coordinates];
     for (const candidate of candidates) {
         if (Array.isArray(candidate) && candidate.length >= 2) {
             const geoJson = candidate === geoJsonCoords;
             const first = Number(candidate[0]), second = Number(candidate[1]);
             const lat = geoJson ? second : first, lon = geoJson ? first : second;
-            if (
-                Number.isFinite(lat) && Number.isFinite(lon) &&
-                lat >= 40 && lat <= 45 && lon >= 20 && lon <= 30
-            ) return { lat, lon };
+            if (Number.isFinite(lat) && Number.isFinite(lon)) return { lat, lon };
         }
         if (candidate && typeof candidate === "object") {
             const lat = Number(candidate.lat ?? candidate.latitude);
             const lon = Number(candidate.lon ?? candidate.lng ?? candidate.longitude);
-            if (
-                Number.isFinite(lat) && Number.isFinite(lon) &&
-                lat >= 40 && lat <= 45 && lon >= 20 && lon <= 30
-            ) return { lat, lon };
+            if (Number.isFinite(lat) && Number.isFinite(lon)) return { lat, lon };
         }
     }
     const lat = Number(vehicle.lat ?? vehicle.latitude ?? vehicle.properties?.lat ?? vehicle.properties?.latitude);
     const lon = Number(vehicle.lon ?? vehicle.lng ?? vehicle.longitude ?? vehicle.properties?.lon ?? vehicle.properties?.lng ?? vehicle.properties?.longitude);
-    if (
-        Number.isFinite(lat) && Number.isFinite(lon) &&
-        lat >= 40 && lat <= 45 && lon >= 20 && lon <= 30
-    ) return { lat, lon };
+    if (Number.isFinite(lat) && Number.isFinite(lon)) return { lat, lon };
     return null;
 }
 
@@ -472,16 +467,8 @@ function connectWS() {
 
     console.log("🔌 Connecting LiveTransport WebSocket...");
     ws = new WebSocket(WS_URL, {
-        // LiveTransport's browser client connects from livetransport.eu.
-        // Some upstream gateways return an empty vehicle snapshot to
-        // non-browser clients unless the Origin header is present.
-        origin: "https://livetransport.eu",
-        headers: {
-            "User-Agent": "Mozilla/5.0 (compatible; StaraZagoraBackend/1.0)"
-        },
         perMessageDeflate: true,
-        handshakeTimeout: 15000,
-        maxPayload: 10 * 1024 * 1024
+        handshakeTimeout: 15000
     });
 
     ws.on("open", () => {
@@ -489,21 +476,21 @@ function connectWS() {
         console.log("🟢 LiveTransport WebSocket connected");
     });
 
-    ws.on("message", (msg, isBinary) => {
-        lastWSMessageAt = new Date().toISOString();
+    ws.on("message", (msg) => {
         try {
             const parsed = decodeWSMessage(msg);
-            const rows = extractVehicleRows(parsed);
-            lastWSVehicleRows = rows.length;
-            const topKeys = parsed && typeof parsed === "object"
-                ? Object.keys(parsed).slice(0, 20).join(",")
-                : typeof parsed;
-            lastWSPayloadInfo = `binary=${!!isBinary}; bytes=${msg?.length || 0}; top=${topKeys}; rows=${rows.length}`;
-
+            const allRows = extractVehicleRows(parsed);
+            const bdzRows = allRows.filter(isBdzVehicle);
+            const rows = allRows.filter(vehicle => !isBdzVehicle(vehicle));
+            if (bdzRows.length) {
+                console.log(`🚆 Filtered ${bdzRows.length} BDZ train rows from combined WebSocket feed`);
+            }
             if (rows.length) {
-                // Keep the latest known position when the feed sends partial
-                // updates instead of a complete vehicle snapshot.
-                const merged = new Map(vehiclesCache.map(v => [vehicleKey(v), v]).filter(([k]) => k));
+                // Keep only non-BDZ vehicles in the public cache. Preserve
+                // partial city-bus updates by merging the latest rows.
+                const merged = new Map(vehiclesCache
+                    .filter(v => !isBdzVehicle(v))
+                    .map(v => [vehicleKey(v), v]).filter(([k]) => k));
                 for (const vehicle of rows) {
                     const key = vehicleKey(vehicle);
                     if (key) merged.set(key, vehicle);
@@ -512,13 +499,12 @@ function connectWS() {
                 console.log(`📍 WebSocket vehicle update: ${rows.length} rows; cached: ${vehiclesCache.length}`);
             } else {
                 const vehiclePayload = parsed && typeof parsed === "object" ? parsed.vehicles : undefined;
-                const payloadSummary = vehiclePayload == null
+                const shape = vehiclePayload == null
                     ? "vehicles field missing/null"
-                    : `vehicles type=${Array.isArray(vehiclePayload) ? "array" : typeof vehiclePayload}; count=${Array.isArray(vehiclePayload) ? vehiclePayload.length : Object.keys(vehiclePayload).length}; keys=${Object.keys(vehiclePayload).slice(0, 12).join(",")}; sample=${JSON.stringify(vehiclePayload).slice(0, 500)}`;
-                console.log("ℹ️ WebSocket message has no recognizable vehicle rows;", lastWSPayloadInfo, "|", payloadSummary);
+                    : `vehicles type=${Array.isArray(vehiclePayload) ? "array" : typeof vehiclePayload}; keys=${Object.keys(vehiclePayload).slice(0, 12).join(",")}; sample=${JSON.stringify(vehiclePayload).slice(0, 700)}`;
+                console.log("ℹ️ WebSocket message has no recognizable vehicle rows; top-level:", Array.isArray(parsed) ? "array" : Object.keys(parsed || {}).slice(0, 12).join(","), "|", shape);
             }
         } catch (e) {
-            lastWSPayloadInfo = `decode error: ${e.message}; bytes=${msg?.length || 0}`;
             console.log("WS parse/decompression error:", e.message);
         }
     });
@@ -594,29 +580,7 @@ app.get("/arrivals/:stopId", async (req, res) => {
 })
 
 app.get("/vehicles", (req, res) => {
-    res.json(vehiclesCache)
-})
-
-// Normalized diagnostic view. It deliberately keeps the raw /vehicles
-// endpoint unchanged for compatibility with existing clients.
-app.get("/vehicles/diagnostic", (req, res) => {
-    const rows = vehiclesCache.map(raw => {
-        const position = vehiclePosition(raw)
-        return {
-            vehicleId: vehicleKey(raw),
-            lineId: Array.isArray(raw) ? String(raw[1] ?? "") : String(raw?.lineId ?? raw?.line ?? ""),
-            lat: position?.lat ?? null,
-            lon: position?.lon ?? null,
-            hasGps: !!position,
-            raw
-        }
-    })
-    res.json({
-        total: rows.length,
-        withGps: rows.filter(v => v.hasGps).length,
-        withoutGps: rows.filter(v => !v.hasGps).length,
-        vehicles: rows
-    })
+    res.json(vehiclesCache.filter(vehicle => !isBdzVehicle(vehicle)))
 })
 
 app.get("/health", (req, res) => {
@@ -627,9 +591,6 @@ app.get("/health", (req, res) => {
         stopCount: stopsCache.length,
         lineKeyCount: Object.keys(linesById).length,
         arrivalsCached: Object.keys(arrivalsCache).length,
-        lastWSMessageAt,
-        lastWSVehicleRows,
-        lastWSPayloadInfo,
         timestamp: new Date().toISOString()
     })
 })
@@ -714,10 +675,7 @@ let arrivalData = null
                 for (const rawArrival of arrivalsCache[stopId]) {
                     const a = normalizeArrival(rawArrival);
                     if (!a) continue;
-                    if (
-                        a.vehicleId &&
-                        a.vehicleId.split("/").pop() === String(requestedVehicleId).split("/").pop()
-                    ) {
+                    if (a.vehicleId && a.vehicleId.split("/").pop() === requestedVehicleId) {
 
                         arrivalData = a
 
