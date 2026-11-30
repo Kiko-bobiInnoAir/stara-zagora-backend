@@ -354,29 +354,84 @@ function decodeWSMessage(message) {
     return parsed;
 }
 
-function extractVehicleRows(parsed) {
-    if (Array.isArray(parsed)) return parsed;
-    if (!parsed || typeof parsed !== "object") return [];
+function isVehicleRow(value) {
+    if (Array.isArray(value)) {
+        return value.length > 0 && (typeof value[0] === "string" || typeof value[0] === "number");
+    }
+    if (!value || typeof value !== "object") return false;
+    const id = value.id ?? value.vehicleId ?? value.vehicle_id ?? value.vehicle ?? value.name;
+    return id != null && (value.position != null || value.location != null || value.coordinates != null || value.coords != null || value.lat != null || value.latitude != null || value.geo != null || value.geometry != null || value.properties != null);
+}
 
-    for (const key of ["vehicles", "data", "items", "features"]) {
-        if (Array.isArray(parsed[key])) return parsed[key];
-        if (parsed[key] && typeof parsed[key] === "object") {
-            const nested = Object.values(parsed[key]);
-            if (nested.length) return nested;
+function extractVehicleRows(parsed) {
+    if (!parsed || typeof parsed !== "object") return [];
+    const root = parsed.vehicles ?? parsed.data ?? parsed.items ?? parsed.features ?? parsed;
+    const rows = [];
+    const seen = new Set();
+    function visit(value, depth = 0) {
+        if (value == null || depth > 6) return;
+        if (Array.isArray(value)) {
+            if (isVehicleRow(value)) { rows.push(value); return; }
+            for (const item of value) visit(item, depth + 1);
+            return;
+        }
+        if (typeof value !== "object") return;
+        if (value.type === "Feature" && value.properties) {
+            const feature = { ...value.properties, geometry: value.geometry };
+            if (isVehicleRow(feature)) rows.push(feature);
+            else visit(value.properties, depth + 1);
+            return;
+        }
+        if (isVehicleRow(value)) { rows.push(value); return; }
+        if (seen.has(value)) return;
+        seen.add(value);
+        for (const [key, child] of Object.entries(value)) {
+            if (!["timestamp", "version", "type"].includes(key)) visit(child, depth + 1);
         }
     }
-
-    // Some feed versions send a dictionary keyed by vehicle ID.
-    const values = Object.values(parsed);
-    const arrays = values.filter(Array.isArray);
-    if (arrays.length) return arrays.flat();
-    const objects = values.filter(v => v && typeof v === "object");
-    return objects;
+    visit(root);
+    const byId = new Map();
+    for (const row of rows) {
+        const id = vehicleKey(row);
+        if (id) byId.set(id, row);
+    }
+    return [...byId.values()];
 }
 
 function vehicleKey(vehicle) {
-    if (Array.isArray(vehicle)) return String(vehicle[0] || "");
-    return String(vehicle?.id ?? vehicle?.vehicleId ?? vehicle?.vehicle_id ?? "");
+    if (Array.isArray(vehicle)) return String(vehicle[0] ?? "");
+    return String(vehicle?.id ?? vehicle?.vehicleId ?? vehicle?.vehicle_id ?? vehicle?.vehicle ?? vehicle?.name ?? "");
+}
+
+function vehiclePosition(vehicle) {
+    if (Array.isArray(vehicle)) {
+        const coords = vehicle[6];
+        if (Array.isArray(coords) && coords.length >= 2) {
+            const lat = Number(coords[0]), lon = Number(coords[1]);
+            if (Number.isFinite(lat) && Number.isFinite(lon)) return { lat, lon };
+        }
+        return null;
+    }
+    if (!vehicle || typeof vehicle !== "object") return null;
+    const geoJsonCoords = vehicle.geometry?.coordinates;
+    const candidates = [vehicle.position, vehicle.location, vehicle.coordinates, vehicle.coords, vehicle.geo?.coords, geoJsonCoords, vehicle.properties?.position, vehicle.properties?.location, vehicle.properties?.coordinates];
+    for (const candidate of candidates) {
+        if (Array.isArray(candidate) && candidate.length >= 2) {
+            const geoJson = candidate === geoJsonCoords;
+            const first = Number(candidate[0]), second = Number(candidate[1]);
+            const lat = geoJson ? second : first, lon = geoJson ? first : second;
+            if (Number.isFinite(lat) && Number.isFinite(lon)) return { lat, lon };
+        }
+        if (candidate && typeof candidate === "object") {
+            const lat = Number(candidate.lat ?? candidate.latitude);
+            const lon = Number(candidate.lon ?? candidate.lng ?? candidate.longitude);
+            if (Number.isFinite(lat) && Number.isFinite(lon)) return { lat, lon };
+        }
+    }
+    const lat = Number(vehicle.lat ?? vehicle.latitude ?? vehicle.properties?.lat ?? vehicle.properties?.latitude);
+    const lon = Number(vehicle.lon ?? vehicle.lng ?? vehicle.longitude ?? vehicle.properties?.lon ?? vehicle.properties?.lng ?? vehicle.properties?.longitude);
+    if (Number.isFinite(lat) && Number.isFinite(lon)) return { lat, lon };
+    return null;
 }
 
 function connectWS() {
@@ -408,7 +463,11 @@ function connectWS() {
                 vehiclesCache = [...merged.values()];
                 console.log(`📍 WebSocket vehicle update: ${rows.length} rows; cached: ${vehiclesCache.length}`);
             } else {
-                console.log("ℹ️ WebSocket message received but no vehicle rows found; top-level:", Array.isArray(parsed) ? "array" : Object.keys(parsed || {}).slice(0, 12).join(","));
+                const vehiclePayload = parsed && typeof parsed === "object" ? parsed.vehicles : undefined;
+                const shape = vehiclePayload == null
+                    ? "vehicles field missing/null"
+                    : `vehicles type=${Array.isArray(vehiclePayload) ? "array" : typeof vehiclePayload}; keys=${Object.keys(vehiclePayload).slice(0, 12).join(",")}; sample=${JSON.stringify(vehiclePayload).slice(0, 700)}`;
+                console.log("ℹ️ WebSocket message has no recognizable vehicle rows; top-level:", Array.isArray(parsed) ? "array" : Object.keys(parsed || {}).slice(0, 12).join(","), "|", shape);
             }
         } catch (e) {
             console.log("WS parse/decompression error:", e.message);
@@ -661,19 +720,16 @@ const vehicleList = Array.isArray(vehiclesCache)
 ? vehiclesCache
 : Object.values(vehiclesCache || {})
 
-const vehicle = vehicleList.find(v => {
-if (!Array.isArray(v)) return false
-
-return String(v[0] || "")
-.split("/")
-.pop() === clean
-})
+const vehicle = vehicleList.find(v =>
+vehicleKey(v).split("/").pop() === clean
+)
 
 let lat, lon
+const position = vehicle ? vehiclePosition(vehicle) : null
 
-if (vehicle && vehicle[6]) {
-lat = vehicle[6][0]
-lon = vehicle[6][1]
+if (position) {
+lat = position.lat
+lon = position.lon
 lastKnownPositions[vehicleId] = { lat, lon }
 } else {
 const last = lastKnownPositions[vehicleId]
