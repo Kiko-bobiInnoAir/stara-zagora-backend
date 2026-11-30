@@ -40,6 +40,9 @@ let vehiclesCache = []
 
 let ws = null
 let isWSConnected = false
+let lastWSMessageAt = null
+let lastWSVehicleRows = 0
+let lastWSPayloadInfo = "no messages yet"
 
 const lockedVehicles = {}
 const lastKnownPositions = {}
@@ -439,8 +442,16 @@ function connectWS() {
 
     console.log("🔌 Connecting LiveTransport WebSocket...");
     ws = new WebSocket(WS_URL, {
+        // LiveTransport's browser client connects from livetransport.eu.
+        // Some upstream gateways return an empty vehicle snapshot to
+        // non-browser clients unless the Origin header is present.
+        origin: "https://livetransport.eu",
+        headers: {
+            "User-Agent": "Mozilla/5.0 (compatible; StaraZagoraBackend/1.0)"
+        },
         perMessageDeflate: true,
-        handshakeTimeout: 15000
+        handshakeTimeout: 15000,
+        maxPayload: 10 * 1024 * 1024
     });
 
     ws.on("open", () => {
@@ -448,10 +459,17 @@ function connectWS() {
         console.log("🟢 LiveTransport WebSocket connected");
     });
 
-    ws.on("message", (msg) => {
+    ws.on("message", (msg, isBinary) => {
+        lastWSMessageAt = new Date().toISOString();
         try {
             const parsed = decodeWSMessage(msg);
             const rows = extractVehicleRows(parsed);
+            lastWSVehicleRows = rows.length;
+            const topKeys = parsed && typeof parsed === "object"
+                ? Object.keys(parsed).slice(0, 20).join(",")
+                : typeof parsed;
+            lastWSPayloadInfo = `binary=${!!isBinary}; bytes=${msg?.length || 0}; top=${topKeys}; rows=${rows.length}`;
+
             if (rows.length) {
                 // Keep the latest known position when the feed sends partial
                 // updates instead of a complete vehicle snapshot.
@@ -464,12 +482,13 @@ function connectWS() {
                 console.log(`📍 WebSocket vehicle update: ${rows.length} rows; cached: ${vehiclesCache.length}`);
             } else {
                 const vehiclePayload = parsed && typeof parsed === "object" ? parsed.vehicles : undefined;
-                const shape = vehiclePayload == null
+                const payloadSummary = vehiclePayload == null
                     ? "vehicles field missing/null"
-                    : `vehicles type=${Array.isArray(vehiclePayload) ? "array" : typeof vehiclePayload}; keys=${Object.keys(vehiclePayload).slice(0, 12).join(",")}; sample=${JSON.stringify(vehiclePayload).slice(0, 700)}`;
-                console.log("ℹ️ WebSocket message has no recognizable vehicle rows; top-level:", Array.isArray(parsed) ? "array" : Object.keys(parsed || {}).slice(0, 12).join(","), "|", shape);
+                    : `vehicles type=${Array.isArray(vehiclePayload) ? "array" : typeof vehiclePayload}; count=${Array.isArray(vehiclePayload) ? vehiclePayload.length : Object.keys(vehiclePayload).length}; keys=${Object.keys(vehiclePayload).slice(0, 12).join(",")}; sample=${JSON.stringify(vehiclePayload).slice(0, 500)}`;
+                console.log("ℹ️ WebSocket message has no recognizable vehicle rows;", lastWSPayloadInfo, "|", payloadSummary);
             }
         } catch (e) {
+            lastWSPayloadInfo = `decode error: ${e.message}; bytes=${msg?.length || 0}`;
             console.log("WS parse/decompression error:", e.message);
         }
     });
@@ -556,6 +575,9 @@ app.get("/health", (req, res) => {
         stopCount: stopsCache.length,
         lineKeyCount: Object.keys(linesById).length,
         arrivalsCached: Object.keys(arrivalsCache).length,
+        lastWSMessageAt,
+        lastWSVehicleRows,
+        lastWSPayloadInfo,
         timestamp: new Date().toISOString()
     })
 })
