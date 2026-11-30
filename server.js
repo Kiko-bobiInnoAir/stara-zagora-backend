@@ -60,7 +60,15 @@ const vehicleFeedDiagnostics = {
     cityRows: 0,
     bdzRows: 0,
     excludedNonCityRows: 0,
-    sampleRows: []
+    sampleRows: [],
+    connectAttempts: 0,
+    currentHeaderProfile: null,
+    lastConnectAt: null,
+    lastCloseCode: null,
+    watchdogReconnects: 0,
+    lastUpgradeStatus: null,
+    negotiatedExtensions: null,
+    negotiatedProtocol: null
 }
 
 let ws = null
@@ -542,23 +550,88 @@ function vehiclePosition(vehicle) {
     return null;
 }
 
+// Header profiles tried in rotation. The browser handshake of livetransport.eu
+// carries a normal browser User-Agent; Node's ws sends none by default and
+// some upstreams answer such clients with an empty feed. Profile 0 mimics the
+// browser; profile 1 is the previous behaviour (kept as a fallback).
+const WS_HEADER_PROFILES = [
+    {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+        "Origin": "https://livetransport.eu",
+        "Accept-Language": "bg-BG,bg;q=0.9,en;q=0.8",
+        "Cache-Control": "no-cache",
+        "Pragma": "no-cache"
+    },
+    {
+        "Origin": "https://livetransport.eu",
+        "Referer": "https://livetransport.eu/"
+    }
+]
+const WS_STALE_MS = 45000        // no frame for this long => reconnect
+const WS_NO_DATA_MS = 60000      // only empty frames for this long => next profile
+let wsProfileIndex = 0
+let wsReconnectTimer = null
+let wsWatchdog = null
+let wsOpenedAt = 0
+let wsLastFrameAt = 0
+
+function scheduleReconnect(delayMs = 3000) {
+    if (wsReconnectTimer) return
+    wsReconnectTimer = setTimeout(() => {
+        wsReconnectTimer = null
+        connectWS()
+    }, delayMs)
+}
+
+function startWsWatchdog(socket) {
+    if (wsWatchdog) clearInterval(wsWatchdog)
+    wsWatchdog = setInterval(() => {
+        if (socket !== ws) return
+        if (socket.readyState !== WebSocket.OPEN) return
+        const now = Date.now()
+        const silentFor = now - (wsLastFrameAt || wsOpenedAt)
+        const noDataFor = now - wsOpenedAt
+        const hasData = vehicleFeedDiagnostics.nonEmptyVehicleFrames > 0 &&
+            vehicleFeedDiagnostics.lastNonEmptyFrameAt &&
+            now - Date.parse(vehicleFeedDiagnostics.lastNonEmptyFrameAt) < WS_NO_DATA_MS
+        if (silentFor > WS_STALE_MS || (!hasData && noDataFor > WS_NO_DATA_MS)) {
+            vehicleFeedDiagnostics.watchdogReconnects++
+            // Try the other handshake profile when the feed stays empty/silent.
+            if (!hasData) wsProfileIndex = (wsProfileIndex + 1) % WS_HEADER_PROFILES.length
+            console.log(`⏱️ WS watchdog: silent ${Math.round(silentFor/1000)}s, no data ${Math.round(noDataFor/1000)}s -> reconnect (profile ${wsProfileIndex})`)
+            try { socket.terminate() } catch (_) {}
+        } else {
+            try { socket.ping() } catch (_) {}
+        }
+    }, 15000)
+}
+
 function connectWS() {
     if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) return;
 
-    console.log("🔌 Connecting LiveTransport WebSocket...");
+    const profile = WS_HEADER_PROFILES[wsProfileIndex % WS_HEADER_PROFILES.length]
+    vehicleFeedDiagnostics.connectAttempts++
+    vehicleFeedDiagnostics.currentHeaderProfile = wsProfileIndex % WS_HEADER_PROFILES.length
+    vehicleFeedDiagnostics.lastConnectAt = new Date().toISOString()
+    console.log(`🔌 Connecting LiveTransport WebSocket (header profile ${vehicleFeedDiagnostics.currentHeaderProfile})...`);
     ws = new WebSocket(WS_URL, {
         perMessageDeflate: true,
         handshakeTimeout: 15000,
-        // Livetransport's browser client connects from this origin.
-        // Include it explicitly for backend-to-upstream parity.
-        headers: {
-            Origin: "https://livetransport.eu",
-            Referer: "https://livetransport.eu/"
-        }
+        headers: profile
+    });
+    const thisSocket = ws
+
+    ws.on("upgrade", (res) => {
+        vehicleFeedDiagnostics.lastUpgradeStatus = res.statusCode
+        vehicleFeedDiagnostics.negotiatedExtensions = res.headers["sec-websocket-extensions"] || null
+        vehicleFeedDiagnostics.negotiatedProtocol = res.headers["sec-websocket-protocol"] || null
     });
 
     ws.on("open", () => {
         isWSConnected = true;
+        wsOpenedAt = Date.now()
+        wsLastFrameAt = 0
+        startWsWatchdog(thisSocket)
         console.log("🟢 LiveTransport WebSocket connected");
     });
 
@@ -572,6 +645,7 @@ function connectWS() {
         else if (ArrayBuffer.isView(msg)) rawFrame = Buffer.from(msg.buffer, msg.byteOffset, msg.byteLength);
         else rawFrame = Buffer.from(msg);
         vehicleFeedDiagnostics.framesReceived++;
+        wsLastFrameAt = Date.now();
         vehicleFeedDiagnostics.lastFrameIsBinary = Boolean(isBinary);
         vehicleFeedDiagnostics.lastFrameBytes = rawFrame.length;
         vehicleFeedDiagnostics.lastFrameGzip = rawFrame.length >= 2 && rawFrame[0] === 0x1f && rawFrame[1] === 0x8b;
@@ -660,8 +734,9 @@ function connectWS() {
 
     ws.on("close", (code, reason) => {
         isWSConnected = false;
+        vehicleFeedDiagnostics.lastCloseCode = code;
         console.log(`🔴 LiveTransport WebSocket closed: ${code} ${String(reason || "")}`);
-        setTimeout(connectWS, 3000);
+        if (thisSocket === ws) scheduleReconnect(3000);
     });
 
     ws.on("error", (e) => {
