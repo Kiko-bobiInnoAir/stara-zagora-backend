@@ -51,11 +51,8 @@ const vehicleFeedDiagnostics = {
     parsedRows: 0,
     cityRows: 0,
     bdzRows: 0,
-    sampleRows: [],
-    lastNonEmptyAt: null,
-    lastNonEmptyRows: 0,
-    lastNonEmptySample: [],
-    frameHistory: []
+    excludedNonCityRows: 0,
+    sampleRows: []
 }
 
 let ws = null
@@ -439,7 +436,17 @@ function vehicleKey(vehicle) {
     return String(vehicle?.id ?? vehicle?.vehicleId ?? vehicle?.vehicle_id ?? vehicle?.vehicle ?? vehicle?.name ?? "");
 }
 
-// Diagnostic classification only. BDZ trains are retained in the public vehicle list.
+// Stara Zagora city fleet IDs from LiveTransport /models:
+// 3/* = city buses (274 models); 11/* = trolleybuses (22 models).
+// 2/* belongs to railway vehicles and is intentionally excluded from V1.
+function isStaraZagoraCityVehicle(vehicle) {
+    const id = vehicleKey(vehicle);
+    return /^(3|11)\//.test(id);
+}
+
+// LiveTransport's combined WebSocket feed includes BDZ trains as well as
+// Stara Zagora city buses. In the positional train tuple, raw[3] is metadata
+// such as ["bv-2", "bdz", ...]. Exclude those rows before caching /vehicles.
 function isBdzVehicle(vehicle) {
     if (Array.isArray(vehicle)) {
         const metadata = vehicle[3];
@@ -447,8 +454,10 @@ function isBdzVehicle(vehicle) {
             metadata.some(value => String(value).toLowerCase() === "bdz");
     }
     if (!vehicle || typeof vehicle !== "object") return false;
-    const direct = [vehicle.operator, vehicle.network, vehicle.city, vehicle.agency, vehicle.feed, vehicle.source]
-        .filter(value => value != null).map(value => String(value).toLowerCase());
+    const direct = [
+        vehicle.operator, vehicle.network, vehicle.city, vehicle.agency,
+        vehicle.feed, vehicle.source
+    ].filter(value => value != null).map(value => String(value).toLowerCase());
     if (direct.some(value => value === "bdz" || value.includes("bulgarian state rail"))) return true;
     const metadata = vehicle.metadata ?? vehicle.route ?? vehicle.properties?.metadata ??
         vehicle.properties?.route ?? vehicle.properties;
@@ -500,7 +509,13 @@ function connectWS() {
     console.log("🔌 Connecting LiveTransport WebSocket...");
     ws = new WebSocket(WS_URL, {
         perMessageDeflate: true,
-        handshakeTimeout: 15000
+        handshakeTimeout: 15000,
+        // Livetransport's browser client connects from this origin.
+        // Include it explicitly for backend-to-upstream parity.
+        headers: {
+            Origin: "https://livetransport.eu",
+            Referer: "https://livetransport.eu/"
+        }
     });
 
     ws.on("open", () => {
@@ -512,15 +527,15 @@ function connectWS() {
         try {
             const parsed = decodeWSMessage(msg);
             const allRows = extractVehicleRows(parsed);
-            const bdzRows = allRows.filter(isBdzVehicle);
-            const nonBdzRows = allRows.filter(vehicle => !isBdzVehicle(vehicle));
+            const cityRows = allRows.filter(isStaraZagoraCityVehicle);
+            const excludedRows = allRows.filter(vehicle => !isStaraZagoraCityVehicle(vehicle));
+            const bdzRows = excludedRows.filter(isBdzVehicle);
 
             vehicleFeedDiagnostics.lastMessageAt = new Date().toISOString();
             vehicleFeedDiagnostics.lastMessageError = null;
             vehicleFeedDiagnostics.topLevelType = Array.isArray(parsed) ? "array" : typeof parsed;
             vehicleFeedDiagnostics.topLevelKeys = parsed && !Array.isArray(parsed) && typeof parsed === "object"
                 ? Object.keys(parsed).slice(0, 30) : [];
-
             const rawVehiclePayload = parsed && typeof parsed === "object" ? parsed.vehicles : undefined;
             vehicleFeedDiagnostics.vehiclesPayloadType = rawVehiclePayload === null ? "null" : typeof rawVehiclePayload;
             vehicleFeedDiagnostics.vehiclesPayloadIsArray = Array.isArray(rawVehiclePayload);
@@ -529,8 +544,8 @@ function connectWS() {
             vehicleFeedDiagnostics.vehiclesPayloadLength = Array.isArray(rawVehiclePayload)
                 ? rawVehiclePayload.length
                 : (rawVehiclePayload && typeof rawVehiclePayload === "object" ? Object.keys(rawVehiclePayload).length : null);
-
-            // Keep a small raw sample and a short history, including empty frames.
+            // Preserve a small raw sample so the actual upstream row format can be fixed precisely.
+            // Truncation keeps the diagnostic endpoint safe to open in a browser.
             try {
                 const rawSample = Array.isArray(rawVehiclePayload)
                     ? rawVehiclePayload.slice(0, 3)
@@ -544,51 +559,39 @@ function connectWS() {
             } catch (_) {
                 vehicleFeedDiagnostics.vehiclesPayloadSample = "[unserializable payload]";
             }
-
-            const sampleRows = allRows.slice(0, 5).map(row => ({
+            vehicleFeedDiagnostics.parsedRows = allRows.length;
+            vehicleFeedDiagnostics.cityRows = cityRows.length;
+            vehicleFeedDiagnostics.bdzRows = bdzRows.length;
+            vehicleFeedDiagnostics.excludedNonCityRows = excludedRows.length;
+            vehicleFeedDiagnostics.sampleRows = allRows.slice(0, 5).map(row => ({
                 id: vehicleKey(row),
                 rowType: Array.isArray(row) ? "tuple" : "object",
                 marker: Array.isArray(row) ? row[3] : (row.operator ?? row.network ?? row.city ?? null),
                 isBdz: isBdzVehicle(row),
-                gps: vehiclePosition(row)
+                isCityFleet: isStaraZagoraCityVehicle(row)
             }));
 
-            vehicleFeedDiagnostics.parsedRows = allRows.length;
-            vehicleFeedDiagnostics.cityRows = nonBdzRows.length; // buses + trolleybuses
-            vehicleFeedDiagnostics.bdzRows = bdzRows.length;     // trains; retained too
-            vehicleFeedDiagnostics.sampleRows = sampleRows;
-            vehicleFeedDiagnostics.frameHistory.push({
-                at: vehicleFeedDiagnostics.lastMessageAt,
-                payloadLength: vehicleFeedDiagnostics.vehiclesPayloadLength,
-                parsedRows: allRows.length,
-                cityRows: nonBdzRows.length,
-                bdzRows: bdzRows.length,
-                topLevelKeys: vehicleFeedDiagnostics.topLevelKeys,
-                sampleRows
-            });
-            if (vehicleFeedDiagnostics.frameHistory.length > 10) {
-                vehicleFeedDiagnostics.frameHistory.shift();
+            if (bdzRows.length) {
+                console.log(`🚆 Excluded ${bdzRows.length} BDZ trains; retained ${cityRows.length} city vehicles`);
             }
 
-            // Preserve the last known positions on empty heartbeat frames.
-            // Cache every category: city buses, trolleybuses AND BDZ trains.
-            if (allRows.length) {
-                const merged = new Map(vehiclesCache.map(v => [vehicleKey(v), v]).filter(([k]) => k));
-                for (const vehicle of allRows) {
+            if (cityRows.length) {
+                // Cache ONLY rows without the BDZ marker. Preserve partial
+                // updates while ensuring no train can remain in the cache.
+                const merged = new Map(vehiclesCache
+                    .filter(isStaraZagoraCityVehicle)
+                    .map(v => [vehicleKey(v), v]).filter(([k]) => k));
+                for (const vehicle of cityRows) {
                     const key = vehicleKey(vehicle);
                     if (key) merged.set(key, vehicle);
                 }
                 vehiclesCache = [...merged.values()];
-
-                vehicleFeedDiagnostics.lastNonEmptyAt = vehicleFeedDiagnostics.lastMessageAt;
-                vehicleFeedDiagnostics.lastNonEmptyRows = allRows.length;
-                vehicleFeedDiagnostics.lastNonEmptySample = sampleRows;
-
-                console.log(`🚍🚎🚆 Vehicle update: ${allRows.length} rows (${nonBdzRows.length} city vehicles + ${bdzRows.length} BDZ trains); cache: ${vehiclesCache.length}`);
+                console.log(`🚌 City vehicle update: ${cityRows.length} rows; cached city vehicles: ${vehiclesCache.length}`);
             } else {
-                console.log("ℹ️ Empty/no-vehicle WebSocket frame; keeping existing vehicle cache. Keys:",
-                    vehicleFeedDiagnostics.topLevelKeys,
-                    "payload length:", vehicleFeedDiagnostics.vehiclesPayloadLength);
+                console.log("⚠️ WebSocket frame parsed but contained no city vehicle rows; parsed rows:", allRows.length,
+                    "BDZ rows:", bdzRows.length,
+                    "top-level:", vehicleFeedDiagnostics.topLevelType,
+                    vehicleFeedDiagnostics.topLevelKeys);
             }
         } catch (e) {
             vehicleFeedDiagnostics.lastMessageAt = new Date().toISOString();
@@ -668,21 +671,24 @@ app.get("/arrivals/:stopId", async (req, res) => {
 })
 
 app.get("/vehicles", (req, res) => {
-    // All map categories are required: city buses, trolleybuses and BDZ trains.
-    res.json(vehiclesCache);
+    // V1 returns only the Stara Zagora city fleet: buses (3/*) and
+    // trolleybuses (11/*), based on the upstream /models catalogue.
+    res.json(vehiclesCache.filter(isStaraZagoraCityVehicle))
 })
 
 app.get("/vehicles/diagnostic", (req, res) => {
+    const cityVehicles = vehiclesCache.filter(isStaraZagoraCityVehicle);
     const bdzInCache = vehiclesCache.filter(isBdzVehicle).length;
     res.json({
         wsConnected: isWSConnected,
         cacheTotal: vehiclesCache.length,
-        cityVehicles: vehiclesCache.length - bdzInCache,
-        bdzVehicles: bdzInCache,
+        cityVehicles: cityVehicles.length,
+        bdzInCache,
+        busVehicles: cityVehicles.filter(v => vehicleKey(v).startsWith("3/")).length,
+        trolleybusVehicles: cityVehicles.filter(v => vehicleKey(v).startsWith("11/")).length,
         feed: vehicleFeedDiagnostics,
-        sampleVehicles: vehiclesCache.slice(0, 10).map(vehicle => ({
+        sampleCityVehicles: cityVehicles.slice(0, 5).map(vehicle => ({
             id: vehicleKey(vehicle),
-            isBdz: isBdzVehicle(vehicle),
             gps: vehiclePosition(vehicle),
             raw: vehicle
         }))
