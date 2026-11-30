@@ -24,8 +24,12 @@ const PORT = process.env.PORT || 3000
 const API = "https://api.livetransport.eu/stara-zagora"
 const WS_URL = "wss://api.livetransport.eu/stara-zagora"
 
+// Public /stops keeps the original Livetransport array format for the
+// existing Android app. Internal maps use normalized stop objects.
 let stopsCache = []
+let normalizedStops = []
 let stopsById = {}
+let stopIdByBoardId = {}
 let linesById = {}
 let arrivalsCache = {}
 let vehiclesCache = []
@@ -89,29 +93,86 @@ return null
 // =======================
 // LOAD STOPS + LINES
 // =======================
+function normalizeStop(raw) {
+    // Livetransport /data returns stops as positional arrays, not {id, name}.
+    if (Array.isArray(raw)) {
+        const id = String(raw[0] ?? "")
+        const name = raw[3] ?? {}
+        const coords = Array.isArray(raw[5]) ? raw[5] : null
+        const boardId = raw[6] != null ? String(raw[6]) : id
+
+        return {
+            id,
+            name,
+            geo: coords ? { coords } : null,
+            boardId,
+            raw
+        }
+    }
+
+    // Keep compatibility if the upstream API later returns objects.
+    if (raw && typeof raw === "object") {
+        const id = String(raw.id ?? "")
+        const name = raw.name ?? {}
+        const coords = raw.geo?.coords ??
+            (Array.isArray(raw.coords) ? raw.coords : null)
+        const boardId = String(raw.boardId ?? raw.virtualBoardId ?? raw.id ?? "")
+
+        return { ...raw, id, name, geo: raw.geo ?? (coords ? { coords } : null), boardId }
+    }
+
+    return null
+}
+
 async function loadStops() {
-try {
-const res = await fetch(`${API}/data`)
-const data = await res.json()
+    try {
+        const res = await fetch(`${API}/data`)
+        if (!res.ok) throw new Error(`Livetransport /data HTTP ${res.status}`)
 
-stopsCache = data.stops || []
+        const data = await res.json()
+        if (!data || !Array.isArray(data.stops)) {
+            throw new Error("Unexpected /data format: stops array missing")
+        }
 
-stopsById = {}
-for (const s of stopsCache) {
-stopsById[s.id] = s
-}
+        // Keep the upstream payload unchanged for the legacy Android client.
+        stopsCache = data.stops
 
-// 🔥 FIX за линии
-linesById = {}
-for (const l of data.lines || []) {
-linesById[l.id] = l
-}
+        normalizedStops = stopsCache
+            .map(normalizeStop)
+            .filter(s => s && s.id)
 
-} catch (e) {
-console.log("Stops error")
-}
+        stopsById = {}
+        stopIdByBoardId = {}
 
+        for (const stop of normalizedStops) {
+            stopsById[stop.id] = stop
+            if (stop.boardId) {
+                stopIdByBoardId[stop.boardId] = stop.id
+            }
+        }
 
+        // Current API uses "routes", not "lines".
+        linesById = {}
+        const upstreamLines = Array.isArray(data.routes) ? data.routes :
+            (Array.isArray(data.lines) ? data.lines : [])
+
+        for (const line of upstreamLines) {
+            if (Array.isArray(line)) {
+                const lineId = String(line[5] ?? line[0] ?? "")
+                if (lineId) linesById[lineId] = { id: lineId, name: line[5] ?? lineId, raw: line }
+                // Some endpoints identify a route by its route key (e.g. 20-3).
+                if (line[0] != null) linesById[String(line[0])] = { id: String(line[0]), name: line[5] ?? line[0], raw: line }
+            } else if (line && typeof line === "object") {
+                const lineId = String(line.id ?? "")
+                if (lineId) linesById[lineId] = line
+            }
+        }
+
+        console.log(`✅ Loaded ${normalizedStops.length} stops and ${Object.keys(linesById).length} line keys`)
+    } catch (e) {
+        // Do not erase a previously valid cache if a temporary request fails.
+        console.log("Stops load error:", e.message)
+    }
 }
 
 // =======================
@@ -164,9 +225,9 @@ async function loadArrivals() {
 if (!stopsCache.length) return
 
 
-const batch = stopsCache.slice(currentIndex, currentIndex + BATCH_SIZE)
+const batch = normalizedStops.slice(currentIndex, currentIndex + BATCH_SIZE)
 
-for (const stop of batch) enqueue(stop.id)
+for (const stop of batch) enqueue(stop.boardId || stop.id)
 
 currentIndex += BATCH_SIZE
 if (currentIndex >= stopsCache.length) currentIndex = 0
@@ -253,12 +314,14 @@ res.json(stopsCache)
 })
 
 app.get("/arrivals/:stopId", (req, res) => {
-const stopId = req.params.stopId
+const requestedId = String(req.params.stopId)
+const internalStopId = stopIdByBoardId[requestedId] || requestedId
+const stop = stopsById[internalStopId]
+const boardId = stop?.boardId || requestedId
 
+if (!arrivalsCache[boardId]) enqueue(boardId)
 
-if (!arrivalsCache[stopId]) enqueue(stopId)
-
-res.json(arrivalsCache[stopId] || [])
+res.json(arrivalsCache[boardId] || [])
 
 
 
@@ -740,8 +803,8 @@ async function startServer() {
 await loadStops()
 
 
-for (let i = 0; i < Math.min(stopsCache.length, 50); i++) {
-enqueue(stopsCache[i].id)
+for (let i = 0; i < Math.min(normalizedStops.length, 50); i++) {
+enqueue(normalizedStops[i].boardId || normalizedStops[i].id)
 }
 
 processQueue()
