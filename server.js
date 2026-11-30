@@ -1,6 +1,7 @@
 const fs = require("fs")
 const express = require("express")
 const WebSocket = require("ws")
+const zlib = require("zlib")
 const vehicleProgress = new Map()
 let routes = {}
 
@@ -249,23 +250,38 @@ isWSConnected = true
 })
 
 ws.on("message", (msg) => {
-try {
-const parsed = JSON.parse(msg)
+    try {
+        // ws normally supplies a Buffer. The upstream feed may wrap its
+        // JSON payload in a GZIP stream (magic bytes 1F 8B 08).
+        let payload = Buffer.isBuffer(msg)
+            ? msg
+            : Buffer.from(msg)
 
-if (Array.isArray(parsed)) {
-vehiclesCache = parsed
-} else if (Array.isArray(parsed?.data)) {
-vehiclesCache = parsed.data
-} else if (Array.isArray(parsed?.vehicles)) {
-vehiclesCache = parsed.vehicles
-} else {
-vehiclesCache = Object.values(parsed || {})
-.filter(v => Array.isArray(v))
-}
+        if (
+            payload.length >= 3 &&
+            payload[0] === 0x1f &&
+            payload[1] === 0x8b &&
+            payload[2] === 0x08
+        ) {
+            payload = zlib.gunzipSync(payload)
+        }
 
-} catch (e) {
-console.log("WS parse error:", e.message)
-}
+        const parsed = JSON.parse(payload.toString("utf8"))
+
+        if (Array.isArray(parsed)) {
+            vehiclesCache = parsed
+        } else if (Array.isArray(parsed?.data)) {
+            vehiclesCache = parsed.data
+        } else if (Array.isArray(parsed?.vehicles)) {
+            vehiclesCache = parsed.vehicles
+        } else {
+            vehiclesCache = Object.values(parsed || {})
+                .filter(v => Array.isArray(v))
+                .flat()
+        }
+    } catch (e) {
+        console.log("WS parse/decompression error:", e.message)
+    }
 })
 
 ws.on("close", () => {
@@ -385,7 +401,6 @@ res.json(htmlRoutes)
 app.get("/liveTracking", async (req, res) => {
 
 const tripId = req.query.tripId
-    if (!tripId) return res.json({ error: "Missing tripId" })
     const requestedVehicleId = req.query.vehicleId
 
     if (!tripId && !requestedVehicleId) {
