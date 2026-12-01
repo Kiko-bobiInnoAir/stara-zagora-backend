@@ -652,8 +652,8 @@ function connectWS() {
         try {
             const parsed = decodeWSMessage(rawFrame);
             const allRows = extractVehicleRows(parsed);
-            const cityRows = allRows.filter(isStaraZagoraCityVehicle);
-            const excludedRows = allRows.filter(vehicle => !isStaraZagoraCityVehicle(vehicle));
+            const cityRows = allRows.filter(vehicle => !isBdzVehicle(vehicle));
+            const excludedRows = allRows.filter(isBdzVehicle);
             const bdzRows = excludedRows.filter(isBdzVehicle);
 
             vehicleFeedDiagnostics.lastMessageAt = new Date().toISOString();
@@ -711,7 +711,7 @@ function connectWS() {
                 // Cache ONLY rows without the BDZ marker. Preserve partial
                 // updates while ensuring no train can remain in the cache.
                 const merged = new Map(vehiclesCache
-                    .filter(isStaraZagoraCityVehicle)
+                    .filter(v => !isBdzVehicle(v))
                     .map(v => [vehicleKey(v), v]).filter(([k]) => k));
                 for (const vehicle of cityRows) {
                     const key = vehicleKey(vehicle);
@@ -806,11 +806,11 @@ app.get("/arrivals/:stopId", async (req, res) => {
 app.get("/vehicles", (req, res) => {
     // V1 returns only the Stara Zagora city fleet: buses (3/*) and
     // trolleybuses (11/*), based on the upstream /models catalogue.
-    res.json(vehiclesCache.filter(isStaraZagoraCityVehicle))
+    res.json(vehiclesCache.filter(vehicle => !isBdzVehicle(vehicle)))
 })
 
 app.get("/vehicles/diagnostic", (req, res) => {
-    const cityVehicles = vehiclesCache.filter(isStaraZagoraCityVehicle);
+    const cityVehicles = vehiclesCache.filter(vehicle => !isBdzVehicle(vehicle));
     const bdzInCache = vehiclesCache.filter(isBdzVehicle).length;
     res.json({
         wsConnected: isWSConnected,
